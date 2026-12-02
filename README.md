@@ -156,3 +156,7 @@ start "" http://127.0.0.1:8080
 * Heft- & Ordner-Dashboard, Canvas-Editor, Labor-Baukasten (`lab.js`), schwebende Unterrichts-Widgets (`widgets.js`), PDF-Import & 300-DPI-Export
 * Automatischer lokaler Demo-Modus für GitHub Pages / statisches Hosting
 * Robuste Offline-Queue-Bereinigung bei gelöschten Heften (`404`-Handling)
+
+## Hinweis
+
+Dieses Projekt wurde mit Unterstützung von KI erstellt. Der Quellcode ist vollständig einsehbar; die Nutzung erfolgt auf eigene Verantwortung und ohne Gewährleistung im Rahmen der jeweiligen Lizenz.
