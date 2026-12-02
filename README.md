@@ -3,7 +3,7 @@
 > Digitales Tafel- & Notizheft für den MINT-Unterricht – optimiert für Wacom-Stiftdisplays (Windows) und iPad (Apple Pencil), mit integriertem Labor-Baukasten, Unterrichts-Widgets, PDF-Pipeline und Multi-Device-Sync.
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v0.0.4-informational?style=flat-square" alt="Version v0.0.4">
+  <img src="https://img.shields.io/badge/Version-v0.0.5-informational?style=flat-square" alt="Version v0.0.5">
   <img src="https://img.shields.io/badge/Frontend-Vanilla_HTML5_%2F_CSS3_%2F_JS-F7DF1E?style=flat-square" alt="Vanilla Frontend">
   <img src="https://img.shields.io/badge/Backend-PHP_8.x_(JSON_Flat--File)-777BB4?style=flat-square&logo=php&logoColor=white" alt="PHP 8.x">
   <img src="https://img.shields.io/badge/Dependencies-Zero_External_CDNs-blue?style=flat-square" alt="Zero External CDNs">
@@ -63,9 +63,9 @@ Auf **GitHub Pages** startet Mint-Board automatisch im **lokalen Demo-Modus** (B
 
 ---
 
-## 💾 Portabler Betrieb auf einem USB-Stick (Windows)
+## 💾 Portabler Betrieb auf USB-Stick oder im Cloudspeicher (ByCS-Drive / OneDrive)
 
-Mint-Board lässt sich komplett ohne Installation, ohne Admin-Rechte und ohne eigenen Webspace direkt von einem USB-Stick starten – ideal für wechselnde Lehrer-PCs im Klassenzimmer. Alle Hefte bleiben dabei direkt im Ordner `data/` auf dem Stick gespeichert.
+Mint-Board lässt sich komplett ohne Installation, ohne Admin-Rechte und ohne eigenen Webspace direkt von einem **USB-Stick** oder aus einem lokal synchronisierten **Cloud-Ordner (ByCS-Drive / Nextcloud oder OneDrive)** starten – ideal für wechselnde Lehrer-PCs im Klassenzimmer. Alle Hefte bleiben dabei direkt im Ordner `data/` auf dem Stick bzw. im Cloudspeicher gespeichert.
 
 ### 1. Portables PHP herunterladen
 1. Die offizielle Windows-Downloadseite öffnen: **[windows.php.net/download](https://windows.php.net/download/)**
@@ -120,12 +120,19 @@ start "" http://127.0.0.1:8080
 * **Beenden:** Nach dem Unterricht einfach das schwarze Konsolenfenster schließen und den USB-Stick über *„Hardware sicher entfernen“* auswerfen, damit alle Änderungen sauber auf den Stick geschrieben sind.
 
 > **Hinweise:**
+> * **Betrieb in ByCS-Drive (Nextcloud) oder OneDrive:** Den gesamten Ordner `Mint-Board-Portable\` einfach in den lokalen Synchronisationsordner legen und dort im Kontextmenü **„Immer auf diesem Gerät behalten“** aktivieren, damit `php.exe` und alle JSON-/Bilddateien immer lokal vorliegen. Nach dem Schließen des Konsolenfensters kurz warten, bis der Sync abgeschlossen ist – und nicht gleichzeitig auf zwei PCs im selben Heft schreiben.
 > * **Sicherheit:** Durch `127.0.0.1` ist der Server ausschließlich lokal auf dem jeweiligen PC erreichbar – andere Geräte im Schul-WLAN haben keinen Zugriff.
 > * **Fehlende DLL-Meldung:** Falls auf einem älteren PC beim Start eine Meldung über eine fehlende `VCRUNTIME140.dll` erscheint, wird einmalig die [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe) auf dem Rechner benötigt (auf aktuellen Windows-10/11-PCs in der Regel bereits vorinstalliert).
 
 ---
 
 ## 📋 Changelog
+
+### `v0.0.5`
+* **Durchgängiges Scrollen & Scrollbalken:** Alle Seiten eines Hefteintrags lassen sich jetzt nahtlos untereinander durchscrollen (Mausrad, 2-Finger-Touch, Maus-Panning sowie neuer griffiger vertikaler Scrollbalken rechts mit Seiten-Anzeige und Direkt-Schreiben auf sichtbare Nachbarseiten)
+* **Unterrichts-Sticker & neue Buchcover:** Integrierter Sticker-Katalog (`stickers/`, z. B. *Achtung Wichtig*, *Grundwissen*, *Arbeitsblatt*, *BayernCloud*) sowie neue Cover-Designs (`covers/`)
+* **Automatische Asset-Bereinigung (`api.php`):** Beim Löschen einer Seite werden nicht mehr referenzierte Bilder, Sticker und PDF-Hintergründe automatisch aus dem `assets/`-Ordner entfernt (duplizierte Seiten und frische Uploads bleiben sicher geschützt)
+* **Dokumentation:** Anleitung für den portablen Betrieb in **ByCS-Drive / OneDrive** ergänzt
 
 ### `v0.0.4`
 * **Komplett-Backup & Wiederherstellung (PHP-Server):** Neuer 1-Klick-Export aller Ordner, Hefte, Seiten und eingebetteten Bilder/PDFs als `.zip`-Archiv (`api.php?action=export_backup`) sowie sichere Wiederherstellung per Chunked-Upload (`1,5 MB`-Chunks für große Archive, Zip-Slip-Schutz, Dateityp-Whitelist & automatisches Rollback bei Fehlern)

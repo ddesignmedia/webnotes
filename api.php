@@ -264,6 +264,89 @@ function deleteDirectoryRecursive(string $dir): bool {
     return @rmdir($dir);
 }
 
+/**
+ * Entfernt verwaiste Bild-/PDF-Dateien aus dem assets/-Ordner eines Hefts,
+ * die von keiner verbleibenden Seite (page_*.json) und nicht in meta.json referenziert werden.
+ *
+ * @param string $nbPath         Pfad zum Heft-Verzeichnis
+ * @param array  $serverMeta     Aktuelle Heft-Metadaten (inkl. verbleibender pages)
+ * @param string $deletedBlob    Zusammengefasster Rohtext gerade gelöschter Seiten (für sofortige Bereinigung)
+ * @param int    $graceSeconds   Karenzzeit für kürzlich hochgeladene, noch nicht gespeicherte Assets
+ */
+function cleanupUnusedNotebookAssets(string $nbPath, array $serverMeta, string $deletedBlob = '', int $graceSeconds = 60): int {
+    $assetsDir = $nbPath . '/assets';
+    if (!is_dir($assetsDir)) {
+        return 0;
+    }
+
+    $assetFiles = @scandir($assetsDir);
+    if ($assetFiles === false) {
+        return 0;
+    }
+
+    // Alle noch aktiven Referenzen aus meta.json + allen verbleibenden page_<id>.json einsammeln
+    $activeChunks = [];
+    $metaEncoded = json_encode($serverMeta, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    if (is_string($metaEncoded)) {
+        $activeChunks[] = $metaEncoded;
+    }
+
+    if (!empty($serverMeta['pages']) && is_array($serverMeta['pages'])) {
+        foreach ($serverMeta['pages'] as $p) {
+            if (!is_array($p) || empty($p['id'])) {
+                continue;
+            }
+            $pid = sanitizeId((string)$p['id'], 'page_');
+            $pFile = $nbPath . '/page_' . $pid . '.json';
+            if (is_file($pFile)) {
+                $raw = @file_get_contents($pFile);
+                if (is_string($raw) && $raw !== '') {
+                    $activeChunks[] = $raw;
+                }
+            }
+        }
+    }
+
+    $activeBlob = implode("\n", $activeChunks);
+    $nowSec = time();
+    $removedCount = 0;
+
+    foreach ($assetFiles as $file) {
+        if ($file === '.' || $file === '..' || $file === '.htaccess') {
+            continue;
+        }
+        $fullPath = $assetsDir . '/' . $file;
+        if (!is_file($fullPath)) {
+            continue;
+        }
+
+        $encodedFile = rawurlencode($file);
+        $isStillReferenced = (strpos($activeBlob, $file) !== false)
+            || ($encodedFile !== $file && strpos($activeBlob, $encodedFile) !== false);
+
+        if ($isStillReferenced) {
+            continue;
+        }
+
+        // Sofort löschen, wenn die Datei nachweislich auf einer gerade gelöschten Seite lag;
+        // andere verwaiste Dateien erst nach der Karenzzeit entfernen (Schutz bei parallelem Upload/Autosave).
+        $wasOnDeletedPage = ($deletedBlob !== '') && (
+            strpos($deletedBlob, $file) !== false
+            || ($encodedFile !== $file && strpos($deletedBlob, $encodedFile) !== false)
+        );
+        $mtime = @filemtime($fullPath);
+        $isOlderThanGrace = ($mtime !== false && ($nowSec - $mtime) >= $graceSeconds);
+
+        if ($wasOnDeletedPage || $isOlderThanGrace) {
+            if (@unlink($fullPath)) {
+                $removedCount++;
+            }
+        }
+    }
+
+    return $removedCount;
+}
+
 function copyDirectoryRecursive(string $src, string $dst): bool {
     if (!is_dir($src)) {
         return false;
@@ -619,17 +702,32 @@ if ($action === 'save_meta') {
             }
         }
 
-        // Gelöschte Seiten-JSONs aufräumen
-        foreach (array_keys($existingPageMap) as $oldPid) {
+        // Gelöschte Seiten-JSONs aufräumen (und vorher Referenzen für sofortiges Asset-Cleanup merken)
+        $deletedChunks = [];
+        $deletedAnyPage = false;
+        foreach ($existingPageMap as $oldPid => $oldPageMeta) {
             if (!isset($keepIds[$oldPid])) {
+                $deletedAnyPage = true;
+                $oldMetaEnc = json_encode($oldPageMeta, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+                if (is_string($oldMetaEnc)) {
+                    $deletedChunks[] = $oldMetaEnc;
+                }
                 $oldFile = $nbPath . '/page_' . $oldPid . '.json';
                 if (file_exists($oldFile)) {
+                    $oldRaw = @file_get_contents($oldFile);
+                    if (is_string($oldRaw) && $oldRaw !== '') {
+                        $deletedChunks[] = $oldRaw;
+                    }
                     @unlink($oldFile);
                 }
             }
         }
 
         $serverMeta['pages'] = $newPages;
+
+        if ($deletedAnyPage) {
+            cleanupUnusedNotebookAssets($nbPath, $serverMeta, implode("\n", $deletedChunks));
+        }
     }
 
     $serverMeta['lastModified'] = $now;

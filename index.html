@@ -201,6 +201,17 @@
                         </svg>
                     </button>
 
+                    <!-- 5b. Unterrichts-Sticker einfügen -->
+                    <button type="button" class="tool-btn" id="btn-toggle-stickers" title="Unterrichts-Sticker einfügen (Wichtig, Grundwissen, Kopie, Arbeitsblatt, BayernCloud)">
+                        <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M15.5 3H5a2 2 0 0 0-2 2v14c0 1.1.9 2 2 2h14a2 2 0 0 0 2-2V8.5L15.5 3Z"></path>
+                            <path d="M15 3v6h6"></path>
+                            <circle cx="9.5" cy="12" r="1" fill="currentColor"></circle>
+                            <circle cx="14.5" cy="12" r="1" fill="currentColor"></circle>
+                            <path d="M9.5 15.5c.8 1 1.7 1.5 2.5 1.5s1.7-.5 2.5-1.5"></path>
+                        </svg>
+                    </button>
+
                     <!-- 6. Seiten-Vorlage / Papierwahl -->
                     <button type="button" class="tool-btn" id="btn-paper-template" title="Papierfarbe, Lineatur &amp; Cover-Vorlage dieser Seite ändern">
                         <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -480,7 +491,12 @@
             <!-- Zentrale Zeichen-Bühne (Canvas-Viewport für Wacom Cintiq 22 & iPad) -->
             <main id="canvas-viewport" class="canvas-viewport">
                 <div id="canvas-transform-stage" class="canvas-transform-stage">
-                    <div id="page-sheet-container" class="page-sheet-container">
+                    <div id="pages-stack" class="pages-stack">
+                        <!-- Durchgängiger Seiten-Stack: Vorschau-Slots für alle Seiten des Hefts -->
+                        <div id="pages-preview-layer" class="pages-preview-layer"></div>
+
+                        <!-- Aktive Zeichen-Seite (wird nahtlos über die jeweils aktive Seite positioniert) -->
+                        <div id="page-sheet-container" class="page-sheet-container">
                         <!-- Layer 1: Papierfarbe, Vektor-Lineatur, Heft-Cover oder hochauflösendes PDF-Hintergrund-Asset -->
                         <canvas id="bg-canvas" class="sheet-canvas layer-bg"></canvas>
 
@@ -574,6 +590,15 @@
                             </div>
                             <textarea id="inline-text-area" class="inline-text-area" placeholder="Text eingeben..."></textarea>
                         </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Vertikaler Scrollbalken rechts zum einfachen Durchscrollen des ganzen Hefteintrags -->
+                <div id="canvas-scrollbar" class="canvas-scrollbar palm-shield-zone" role="scrollbar" aria-label="Hefteintrag scrollen" aria-orientation="vertical" aria-controls="canvas-transform-stage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                    <div id="canvas-scrollbar-track" class="canvas-scrollbar-track">
+                        <div id="canvas-scrollbar-thumb" class="canvas-scrollbar-thumb"></div>
+                        <div id="canvas-scrollbar-tooltip" class="canvas-scrollbar-tooltip hidden">Seite 1 / 1</div>
                     </div>
                 </div>
 
@@ -627,6 +652,36 @@
                             <path d="M8 11V7a4 4 0 0 1 8 0v4"></path>
                         </svg>
                     </button>
+                </div>
+
+                <!-- Schwebender Sticker-Katalog (direkt neben "Bild einfügen" aufrufbar) -->
+                <div id="sticker-picker-popover" class="sticker-picker-popover palm-shield-zone hidden" role="dialog" aria-label="Sticker auswählen">
+                    <div class="sticker-picker-header">
+                        <span class="sticker-picker-title">✨ Unterrichts-Sticker</span>
+                        <button type="button" id="btn-close-sticker-picker" class="lab-panel-close" title="Schließen">✕</button>
+                    </div>
+                    <div class="sticker-picker-grid">
+                        <button type="button" class="sticker-card-btn" data-sticker-src="stickers/achtung_wichtig.png" data-sticker-label="Achtung Wichtig!">
+                            <img src="stickers/achtung_wichtig.png" alt="Achtung Wichtig!" loading="lazy">
+                            <span>Achtung Wichtig!</span>
+                        </button>
+                        <button type="button" class="sticker-card-btn" data-sticker-src="stickers/grundwissen.png" data-sticker-label="Grundwissen!">
+                            <img src="stickers/grundwissen.png" alt="Grundwissen!" loading="lazy">
+                            <span>Grundwissen!</span>
+                        </button>
+                        <button type="button" class="sticker-card-btn" data-sticker-src="stickers/denk_an_die_kopie.png" data-sticker-label="Denk an die Kopie!">
+                            <img src="stickers/denk_an_die_kopie.png" alt="Denk an die Kopie!" loading="lazy">
+                            <span>Denk an die Kopie!</span>
+                        </button>
+                        <button type="button" class="sticker-card-btn" data-sticker-src="stickers/arbeitsblatt.png" data-sticker-label="Hier gab es ein Arbeitsblatt!">
+                            <img src="stickers/arbeitsblatt.png" alt="Hier gab es ein Arbeitsblatt!" loading="lazy">
+                            <span>Arbeitsblatt!</span>
+                        </button>
+                        <button type="button" class="sticker-card-btn" data-sticker-src="stickers/bayerncloud.png" data-sticker-label="Schau auch in die BayernCloud!">
+                            <img src="stickers/bayerncloud.png" alt="Schau auch in die BayernCloud!" loading="lazy">
+                            <span>BayernCloud!</span>
+                        </button>
+                    </div>
                 </div>
 
                 <!-- Schwebender Formen-Katalog (analog zum Chemie-Labor) -->
@@ -1006,6 +1061,34 @@
                             </span>
                             <span class="cover-preset-name">Anthrazit</span>
                         </button>
+                        <button type="button" class="cover-preset-card" data-cover-preset="star_geometric" data-bg="#152b47" data-spine="#152b47" data-cover-image="covers/cover_minimal_geometric.jpg">
+                            <span class="cover-mini-preview cover-mini-preview-img" style="background-image: url('covers/cover_minimal_geometric.jpg');"></span>
+                            <span class="cover-preset-name">Stern Geometrie</span>
+                        </button>
+                        <button type="button" class="cover-preset-card" data-cover-preset="star_dark_glass" data-bg="#111827" data-spine="#111827" data-cover-image="covers/cover_dark_glass.jpg">
+                            <span class="cover-mini-preview cover-mini-preview-img" style="background-image: url('covers/cover_dark_glass.jpg');"></span>
+                            <span class="cover-preset-name">Stern Dark Glass</span>
+                        </button>
+                        <button type="button" class="cover-preset-card" data-cover-preset="star_organic" data-bg="#526a61" data-spine="#526a61" data-cover-image="covers/cover_organic_editorial.jpg">
+                            <span class="cover-mini-preview cover-mini-preview-img" style="background-image: url('covers/cover_organic_editorial.jpg');"></span>
+                            <span class="cover-preset-name">Stern Organisch</span>
+                        </button>
+                        <button type="button" class="cover-preset-card" data-cover-preset="star_organic_orange" data-bg="#c25e42" data-spine="#c25e42" data-cover-image="covers/cover_organic_orange.jpg">
+                            <span class="cover-mini-preview cover-mini-preview-img" style="background-image: url('covers/cover_organic_orange.jpg');"></span>
+                            <span class="cover-preset-name">Organisch Orange</span>
+                        </button>
+                        <button type="button" class="cover-preset-card" data-cover-preset="star_organic_blue" data-bg="#2b579a" data-spine="#2b579a" data-cover-image="covers/cover_organic_blue.jpg">
+                            <span class="cover-mini-preview cover-mini-preview-img" style="background-image: url('covers/cover_organic_blue.jpg');"></span>
+                            <span class="cover-preset-name">Organisch Blau</span>
+                        </button>
+                        <button type="button" class="cover-preset-card" data-cover-preset="star_organic_red" data-bg="#b91c1c" data-spine="#b91c1c" data-cover-image="covers/cover_organic_red.jpg">
+                            <span class="cover-mini-preview cover-mini-preview-img" style="background-image: url('covers/cover_organic_red.jpg');"></span>
+                            <span class="cover-preset-name">Organisch Rot</span>
+                        </button>
+                        <button type="button" class="cover-preset-card" data-cover-preset="star_organic_magenta" data-bg="#86198f" data-spine="#86198f" data-cover-image="covers/cover_organic_magenta.jpg">
+                            <span class="cover-mini-preview cover-mini-preview-img" style="background-image: url('covers/cover_organic_magenta.jpg');"></span>
+                            <span class="cover-preset-name">Organisch Magenta</span>
+                        </button>
                         <button type="button" class="cover-preset-card" data-cover-preset="none" data-bg="#fbf8ee" data-spine="#e2e8f0">
                             <span class="cover-mini-preview no-cover-preview">Ohne</span>
                             <span class="cover-preset-name">Kein Cover</span>
@@ -1014,11 +1097,11 @@
 
                     <div class="form-row-2" style="margin-top: 12px;">
                         <div>
-                            <label class="form-label" for="nb-cover-pattern">Cover-Muster</label>
+                            <label class="form-label" for="nb-cover-pattern">Cover-Variante</label>
                             <select id="nb-cover-pattern" class="form-input">
-                                <option value="school_label" selected>Schulheft-Etikett (Weißes Schild)</option>
+                                <option value="school_label" selected>Mit Fach- &amp; Klasse-Feld (oben)</option>
                                 <option value="mint_grid">MINT-Grid (Dezentes Geometrie-Raster)</option>
-                                <option value="minimal">Minimalistisch (Blanko mit Buchrücken)</option>
+                                <option value="minimal">Pur / Minimalistisch (ohne Feld)</option>
                             </select>
                         </div>
                         <div>
@@ -1031,6 +1114,17 @@
                                     <span class="paper-swatch" style="background: #ffffff;"></span> Reinweiß
                                 </button>
                             </div>
+                        </div>
+                    </div>
+
+                    <div class="form-row-2" id="nb-cover-fields-row" style="margin-top: 10px;">
+                        <div>
+                            <label class="form-label" for="nb-input-subject">Fach (optional, sonst zum Selbstbeschriften)</label>
+                            <input type="text" id="nb-input-subject" class="form-input" placeholder="z. B. Chemie, NTB, Mathematik">
+                        </div>
+                        <div>
+                            <label class="form-label" for="nb-input-class">Klasse (optional)</label>
+                            <input type="text" id="nb-input-class" class="form-input" placeholder="z. B. 9b, 5a, Q11">
                         </div>
                     </div>
 
@@ -1080,6 +1174,16 @@
                     </button>
                 </div>
 
+                <label class="form-label" style="margin-top: 16px;">Cover-Variante (für Cover-Seiten)</label>
+                <div class="paper-color-choices" id="page-cover-pattern-choices" style="margin-bottom: 6px;">
+                    <button type="button" class="paper-color-btn active" data-page-cover-pattern="school_label">
+                        Mit Fach- &amp; Klasse-Feld (oben)
+                    </button>
+                    <button type="button" class="paper-color-btn" data-page-cover-pattern="minimal">
+                        Pur (ohne Feld)
+                    </button>
+                </div>
+
                 <label class="form-label" style="margin-top: 16px;">Lineatur / Seiten-Typ</label>
                 <div class="template-presets-grid" id="page-template-grid">
                     <button type="button" class="template-card" data-page-tpl="grid_5mm">
@@ -1105,6 +1209,34 @@
                     <button type="button" class="template-card" data-page-tpl="cover_ocean">
                         <div class="tpl-preview" style="background: linear-gradient(90deg, #4a78c2 22%, #2b579a 22%);"></div>
                         <span>Cover Ozean</span>
+                    </button>
+                    <button type="button" class="template-card" data-page-tpl="cover_star_geometric">
+                        <div class="tpl-preview" style="background: url('covers/cover_minimal_geometric.jpg') center/cover no-repeat;"></div>
+                        <span>Stern Geometrie</span>
+                    </button>
+                    <button type="button" class="template-card" data-page-tpl="cover_star_dark_glass">
+                        <div class="tpl-preview" style="background: url('covers/cover_dark_glass.jpg') center/cover no-repeat;"></div>
+                        <span>Stern Dark Glass</span>
+                    </button>
+                    <button type="button" class="template-card" data-page-tpl="cover_star_organic">
+                        <div class="tpl-preview" style="background: url('covers/cover_organic_editorial.jpg') center/cover no-repeat;"></div>
+                        <span>Stern Organisch</span>
+                    </button>
+                    <button type="button" class="template-card" data-page-tpl="cover_star_organic_orange">
+                        <div class="tpl-preview" style="background: url('covers/cover_organic_orange.jpg') center/cover no-repeat;"></div>
+                        <span>Organisch Orange</span>
+                    </button>
+                    <button type="button" class="template-card" data-page-tpl="cover_star_organic_blue">
+                        <div class="tpl-preview" style="background: url('covers/cover_organic_blue.jpg') center/cover no-repeat;"></div>
+                        <span>Organisch Blau</span>
+                    </button>
+                    <button type="button" class="template-card" data-page-tpl="cover_star_organic_red">
+                        <div class="tpl-preview" style="background: url('covers/cover_organic_red.jpg') center/cover no-repeat;"></div>
+                        <span>Organisch Rot</span>
+                    </button>
+                    <button type="button" class="template-card" data-page-tpl="cover_star_organic_magenta">
+                        <div class="tpl-preview" style="background: url('covers/cover_organic_magenta.jpg') center/cover no-repeat;"></div>
+                        <span>Organisch Magenta</span>
                     </button>
                 </div>
             </div>

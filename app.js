@@ -17,6 +17,9 @@
     // =========================================================================
     const PAGE_WIDTH = 1120;
     const PAGE_HEIGHT = 1584; // Exaktes DIN-A4 Seitenverhältnis (21,0 cm × 29,7 cm)
+    const PAGE_GAP = 40;      // Vertikaler Abstand zwischen Seiten im durchgängigen Scroll-Modus
+    const PAGE_STRIDE = PAGE_HEIGHT + PAGE_GAP;
+    const PREVIEW_SCALE = 0.75; // RAM-schonende Vorschau-Auflösung für inaktive Seiten im Stack
     const PX_PER_CM = PAGE_WIDTH / 21; // Exakt 53,3333... px = 1,0 cm auf DIN A4 (2 Karos)
     const GRID_STEP_5MM = PX_PER_CM / 2; // Exakt 26,6666... px = 0,5 cm (1 Karo / Punktabstand)
     const HOLD_TO_SNAP_MS = 450;
@@ -199,7 +202,13 @@
 
         DOM.canvasViewport = document.getElementById('canvas-viewport');
         DOM.transformStage = document.getElementById('canvas-transform-stage');
+        DOM.pagesStack = document.getElementById('pages-stack');
+        DOM.pagesPreviewLayer = document.getElementById('pages-preview-layer');
         DOM.sheetContainer = document.getElementById('page-sheet-container');
+        DOM.canvasScrollbar = document.getElementById('canvas-scrollbar');
+        DOM.canvasScrollbarTrack = document.getElementById('canvas-scrollbar-track');
+        DOM.canvasScrollbarThumb = document.getElementById('canvas-scrollbar-thumb');
+        DOM.canvasScrollbarTooltip = document.getElementById('canvas-scrollbar-tooltip');
 
         DOM.bgCanvas = document.getElementById('bg-canvas');
         DOM.mainCanvas = document.getElementById('main-canvas');
@@ -781,17 +790,34 @@
             const cov = nb.coverStyle || {};
             const bgColor = cov.bgColor || '#88b378';
             const spineColor = cov.spineColor || '#a3c995';
+            const coverImage = cov.coverImage || COVER_IMAGE_PRESETS['cover_' + (cov.preset || '')] || null;
+            const hasTopLabel = coverImage && (cov.pattern || 'school_label') === 'school_label';
             const dateStr = nb.lastModified ? new Date(nb.lastModified).toLocaleDateString('de-DE') : '';
 
             const card = document.createElement('div');
             card.className = 'notebook-card';
+            const boxClass = coverImage
+                ? `notebook-cover-box has-cover-image${hasTopLabel ? ' has-top-label' : ''}`
+                : 'notebook-cover-box';
+            const boxStyle = coverImage
+                ? `background-color: ${escapeHtml(bgColor)}; background-image: url('${escapeHtml(coverImage)}');`
+                : `background: ${escapeHtml(bgColor)};`;
+            const spineHtml = coverImage
+                ? ''
+                : `<div class="notebook-cover-spine" style="background: ${escapeHtml(spineColor)};"></div>`;
+            const labelSubParts = [];
+            if (cov.subject) labelSubParts.push(escapeHtml(cov.subject));
+            if (cov.className) labelSubParts.push('Kl. ' + escapeHtml(cov.className));
+            const labelSubText = labelSubParts.length > 0
+                ? labelSubParts.join(' · ')
+                : `${nb.pageCount || 1} Seiten`;
             card.innerHTML = `
-                <div class="notebook-cover-box" style="background: ${escapeHtml(bgColor)};">
-                    <div class="notebook-cover-spine" style="background: ${escapeHtml(spineColor)};"></div>
+                <div class="${boxClass}" style="${boxStyle}">
+                    ${spineHtml}
                     <div class="notebook-cover-body">
                         <div class="notebook-cover-label">
                             <div class="notebook-cover-label-title">${escapeHtml(nb.title || 'Heft')}</div>
-                            <div class="notebook-cover-label-sub">${nb.pageCount || 1} Seiten</div>
+                            <div class="notebook-cover-label-sub">${labelSubText}</div>
                         </div>
                     </div>
                     <button type="button" class="notebook-card-menu-btn" title="Heft-Aktionen (Duplizieren / Verschieben / Löschen)">⋯</button>
@@ -931,9 +957,248 @@
         clearObjectSelection();
         commitInlineTextIfActive();
 
+        rebuildPagesStack(true);
         fitPageToViewport(true);
-        await selectPage(AppState.currentPageIndex);
+        await selectPage(AppState.currentPageIndex, { scrollToPage: true });
         renderSidebarThumbnails();
+    }
+
+    // =========================================================================
+    // DURCHGÄNGIGER SEITEN-STACK & LAZY-PREVIEW-RENDERING
+    // =========================================================================
+    let _pagesStackSignature = '';
+    const _previewRenderedPages = new Set();
+    const _pageFetchPromises = new Map();
+    let _selectPageSeq = 0;
+    let _scrollSyncRaf = null;
+    let _scrollbarDragState = null;
+
+    function getPageCount() {
+        return (AppState.currentNotebook && Array.isArray(AppState.currentNotebook.pages))
+            ? AppState.currentNotebook.pages.length
+            : 1;
+    }
+
+    function getPageTop(index) {
+        return Math.max(0, index) * PAGE_STRIDE;
+    }
+
+    function getTotalDocumentHeight() {
+        const count = getPageCount();
+        return Math.max(PAGE_HEIGHT, count * PAGE_HEIGHT + Math.max(0, count - 1) * PAGE_GAP);
+    }
+
+    function getPagesSignature() {
+        if (!AppState.currentNotebook || !Array.isArray(AppState.currentNotebook.pages)) return '';
+        return AppState.currentNotebook.id + ':' + AppState.currentNotebook.pages.map(p => p.id).join(',');
+    }
+
+    function positionActiveSheetContainer(index) {
+        if (!DOM.sheetContainer) return;
+        DOM.sheetContainer.style.top = getPageTop(index) + 'px';
+        cachedCanvasRect = null;
+    }
+
+    function rebuildPagesStack(force = false) {
+        if (!DOM.pagesStack || !DOM.pagesPreviewLayer || !AppState.currentNotebook) return;
+        const sig = getPagesSignature();
+        if (!force && sig === _pagesStackSignature) {
+            DOM.pagesStack.style.height = getTotalDocumentHeight() + 'px';
+            positionActiveSheetContainer(AppState.currentPageIndex);
+            updateCanvasScrollbar();
+            return;
+        }
+        _pagesStackSignature = sig;
+        _previewRenderedPages.clear();
+
+        const pages = AppState.currentNotebook.pages || [];
+        DOM.pagesStack.style.height = getTotalDocumentHeight() + 'px';
+        DOM.pagesPreviewLayer.innerHTML = '';
+
+        const frag = document.createDocumentFragment();
+        const prevW = Math.round(PAGE_WIDTH * PREVIEW_SCALE);
+        const prevH = Math.round(PAGE_HEIGHT * PREVIEW_SCALE);
+
+        pages.forEach((pMeta, idx) => {
+            const slot = document.createElement('div');
+            slot.className = 'page-preview-slot';
+            slot.dataset.pageIndex = String(idx);
+            slot.dataset.pageId = pMeta.id;
+            slot.style.top = getPageTop(idx) + 'px';
+            slot.style.background = pMeta.paperColor || '#fbf8ee';
+
+            const canvas = document.createElement('canvas');
+            canvas.className = 'page-preview-canvas';
+            canvas.width = prevW;
+            canvas.height = prevH;
+            slot.appendChild(canvas);
+
+            const num = document.createElement('span');
+            num.className = 'page-slot-number';
+            num.textContent = String(idx + 1);
+            slot.appendChild(num);
+
+            frag.appendChild(slot);
+        });
+
+        DOM.pagesPreviewLayer.appendChild(frag);
+        positionActiveSheetContainer(AppState.currentPageIndex);
+        updateCanvasScrollbar();
+        syncVisiblePreviewPages();
+    }
+
+    async function ensurePageDataLoaded(pageMeta) {
+        if (!pageMeta || !AppState.currentNotebook) return null;
+        if (AppState.pagesCache[pageMeta.id]) return AppState.pagesCache[pageMeta.id];
+        if (_pageFetchPromises.has(pageMeta.id)) {
+            return _pageFetchPromises.get(pageMeta.id);
+        }
+        const p = (async () => {
+            try {
+                const res = await apiCall('get_page', {
+                    notebookId: AppState.currentNotebook.id,
+                    pageId: pageMeta.id
+                }, 'GET');
+                if (res.ok && res.page) {
+                    AppState.pagesCache[pageMeta.id] = res.page;
+                }
+            } catch (_) {}
+            return AppState.pagesCache[pageMeta.id] || null;
+        })().finally(() => {
+            _pageFetchPromises.delete(pageMeta.id);
+        });
+        _pageFetchPromises.set(pageMeta.id, p);
+        return p;
+    }
+
+    function snapshotActivePageToPreview(pageIndex) {
+        if (!DOM.pagesPreviewLayer || !DOM.bgCanvas || !DOM.mainCanvas || !AppState.currentNotebook) return;
+        const pMeta = AppState.currentNotebook.pages[pageIndex];
+        if (!pMeta) return;
+        const slot = DOM.pagesPreviewLayer.querySelector(`.page-preview-slot[data-page-index="${pageIndex}"]`);
+        if (!slot) return;
+        const canvas = slot.querySelector('.page-preview-canvas');
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(DOM.bgCanvas, 0, 0, canvas.width, canvas.height);
+        ctx.drawImage(DOM.mainCanvas, 0, 0, canvas.width, canvas.height);
+        _previewRenderedPages.add(pMeta.id);
+    }
+
+    async function renderPreviewSlot(pageIndex, force = false) {
+        if (!DOM.pagesPreviewLayer || !AppState.currentNotebook) return;
+        const pMeta = AppState.currentNotebook.pages[pageIndex];
+        if (!pMeta) return;
+        if (!force && _previewRenderedPages.has(pMeta.id)) return;
+        const slot = DOM.pagesPreviewLayer.querySelector(`.page-preview-slot[data-page-index="${pageIndex}"]`);
+        if (!slot) return;
+        const canvas = slot.querySelector('.page-preview-canvas');
+        if (!canvas) return;
+
+        _previewRenderedPages.add(pMeta.id);
+        const pData = await ensurePageDataLoaded(pMeta);
+        // Falls das Heft inzwischen gewechselt wurde, abbrechen
+        if (!AppState.currentNotebook || AppState.currentNotebook.pages[pageIndex]?.id !== pMeta.id) return;
+
+        const ctx = canvas.getContext('2d');
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        await renderPageBackgroundToContext(ctx, canvas.width, canvas.height, pMeta, AppState.currentNotebook);
+        if (pData) {
+            await renderPageObjectsToContext(ctx, canvas.width, canvas.height, pData);
+        }
+    }
+
+    function getVisiblePageRange() {
+        const count = getPageCount();
+        if (!DOM.canvasViewport) return { first: 0, last: Math.min(1, count - 1), center: AppState.currentPageIndex };
+        const vh = DOM.canvasViewport.clientHeight || window.innerHeight - 110;
+        const zoom = Math.max(0.1, AppState.viewZoom);
+        const topDocY = (-AppState.viewPanY) / zoom - 24;
+        const bottomDocY = (vh - AppState.viewPanY) / zoom - 24;
+        const midDocY = (topDocY + bottomDocY) * 0.5;
+
+        const first = Math.max(0, Math.floor(topDocY / PAGE_STRIDE));
+        const last = Math.min(count - 1, Math.floor(Math.max(0, bottomDocY) / PAGE_STRIDE));
+        const center = Math.max(0, Math.min(count - 1, Math.floor((midDocY + PAGE_GAP * 0.5) / PAGE_STRIDE)));
+        return { first, last, center };
+    }
+
+    function syncVisiblePreviewPages() {
+        if (!AppState.currentNotebook || !DOM.pagesPreviewLayer) return;
+        const count = getPageCount();
+        const { first, last } = getVisiblePageRange();
+        const from = Math.max(0, first - 1);
+        const to = Math.min(count - 1, last + 1);
+        for (let i = from; i <= to; i++) {
+            if (i === AppState.currentPageIndex) continue;
+            renderPreviewSlot(i, false);
+        }
+    }
+
+    function syncActivePageFromScroll() {
+        if (!AppState.currentNotebook) return;
+        if (AppState.isPenDrawing || AppState.editingTextObj || AppState.lassoSelection || AppState.selectedObject) {
+            return;
+        }
+        const { center } = getVisiblePageRange();
+        if (center !== AppState.currentPageIndex) {
+            selectPage(center, { scrollToPage: false });
+        }
+    }
+
+    function scheduleScrollSync() {
+        if (_scrollSyncRaf !== null) return;
+        _scrollSyncRaf = requestAnimationFrame(() => {
+            _scrollSyncRaf = null;
+            syncVisiblePreviewPages();
+            syncActivePageFromScroll();
+        });
+    }
+
+    function getPageIndexAtClientY(clientY) {
+        if (!DOM.pagesStack || !AppState.currentNotebook) return AppState.currentPageIndex;
+        const rect = DOM.pagesStack.getBoundingClientRect();
+        if (rect.height <= 0) return AppState.currentPageIndex;
+        const docY = (clientY - rect.top) / Math.max(0.1, AppState.viewZoom);
+        const idx = Math.floor((docY + PAGE_GAP * 0.5) / PAGE_STRIDE);
+        return Math.max(0, Math.min(getPageCount() - 1, idx));
+    }
+
+    function ensurePageActiveAtClientY(clientY) {
+        if (!AppState.currentNotebook) return;
+        const hitIdx = getPageIndexAtClientY(clientY);
+        if (hitIdx === AppState.currentPageIndex) return;
+        // Sofort synchron umschalten, damit ein Stift- oder Maus-Ansatz direkt auf der getroffenen Seite landet
+        commitInlineTextIfActive();
+        clearLassoSelection();
+        clearObjectSelection();
+        flushPendingPageSave();
+        snapshotActivePageToPreview(AppState.currentPageIndex);
+        AppState.currentPageIndex = hitIdx;
+        positionActiveSheetContainer(hitIdx);
+        updatePageIndicator();
+        highlightActiveThumbnail();
+        updateUndoRedoButtons();
+        const pageMeta = getCurrentPageMeta();
+        if (pageMeta && AppState.pagesCache[pageMeta.id]) {
+            renderCurrentPageFull();
+        } else {
+            selectPage(hitIdx, { scrollToPage: false });
+        }
+    }
+
+    function scrollToPage(index, align = 'top') {
+        const count = getPageCount();
+        const clamped = Math.max(0, Math.min(index, count - 1));
+        const pageTop = getPageTop(clamped);
+        if (align === 'center') {
+            const vh = DOM.canvasViewport.clientHeight || window.innerHeight - 110;
+            AppState.viewPanY = (vh - PAGE_HEIGHT * AppState.viewZoom) / 2 - (24 + pageTop) * AppState.viewZoom;
+        } else {
+            AppState.viewPanY = -pageTop * AppState.viewZoom;
+        }
+        applyViewportTransform();
     }
 
     function getCurrentPageMeta() {
@@ -959,8 +1224,12 @@
         return AppState.pagesCache[meta.id];
     }
 
-    async function selectPage(index) {
+    async function selectPage(index, options = {}) {
         if (!AppState.currentNotebook || index < 0 || index >= AppState.currentNotebook.pages.length) return;
+        const shouldScroll = options.scrollToPage !== false;
+        const prevIndex = AppState.currentPageIndex;
+        const seq = ++_selectPageSeq;
+
         commitInlineTextIfActive();
         clearLassoSelection();
         clearObjectSelection();
@@ -968,31 +1237,120 @@
         // Falls aktuelle Seite ungespeicherte Änderungen hat, vor Seitenwechsel im Hintergrund sichern
         flushPendingPageSave();
 
-        AppState.currentPageIndex = index;
-        const pageMeta = getCurrentPageMeta();
-
-        if (!AppState.pagesCache[pageMeta.id]) {
-            try {
-                const res = await apiCall('get_page', {
-                    notebookId: AppState.currentNotebook.id,
-                    pageId: pageMeta.id
-                }, 'GET');
-                if (res.ok && res.page) {
-                    AppState.pagesCache[pageMeta.id] = res.page;
-                }
-            } catch (_) {}
+        if (prevIndex !== index) {
+            snapshotActivePageToPreview(prevIndex);
         }
+
+        AppState.currentPageIndex = index;
+        positionActiveSheetContainer(index);
+
+        if (shouldScroll) {
+            scrollToPage(index, options.align || 'top');
+        }
+
+        const pageMeta = getCurrentPageMeta();
+        await ensurePageDataLoaded(pageMeta);
+
+        if (seq !== _selectPageSeq) return;
 
         updatePageIndicator();
         await renderCurrentPageFull();
+        if (seq !== _selectPageSeq) return;
+        snapshotActivePageToPreview(index);
         highlightActiveThumbnail();
         updateUndoRedoButtons();
+        updateCanvasScrollbar();
+        syncVisiblePreviewPages();
     }
 
     function updatePageIndicator() {
         const total = AppState.currentNotebook ? AppState.currentNotebook.pages.length : 1;
         const curr = AppState.currentPageIndex + 1;
         DOM.pageIndicatorText.textContent = `Seite ${curr} von ${total}`;
+    }
+
+    const COVER_IMAGE_PRESETS = {
+        cover_star_geometric: 'covers/cover_minimal_geometric.jpg',
+        cover_star_dark_glass: 'covers/cover_dark_glass.jpg',
+        cover_star_organic: 'covers/cover_organic_editorial.jpg',
+        cover_star_organic_orange: 'covers/cover_organic_orange.jpg',
+        cover_star_organic_blue: 'covers/cover_organic_blue.jpg',
+        cover_star_organic_red: 'covers/cover_organic_red.jpg',
+        cover_star_organic_magenta: 'covers/cover_organic_magenta.jpg'
+    };
+    const _coverImageCache = new Map();
+
+    function loadCoverImage(src) {
+        if (!src) return Promise.resolve(null);
+        if (_coverImageCache.has(src)) return _coverImageCache.get(src);
+        const promise = new Promise((resolve) => {
+            const img = new Image();
+            img.onload = () => resolve(img);
+            img.onerror = () => resolve(null);
+            img.src = src;
+        });
+        _coverImageCache.set(src, promise);
+        return promise;
+    }
+
+    function drawTopSubjectClassLabel(ctx, cov) {
+        const lblW = 760;
+        const lblH = 176;
+        const lblX = (PAGE_WIDTH - lblW) / 2;
+        const lblY = 64;
+
+        ctx.save();
+        ctx.shadowColor = 'rgba(15, 23, 42, 0.14)';
+        ctx.shadowBlur = 18;
+        ctx.shadowOffsetY = 6;
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+        drawRoundedRectPath(ctx, lblX, lblY, lblW, lblH, 18);
+        ctx.fill();
+        ctx.restore();
+
+        ctx.strokeStyle = 'rgba(15, 23, 42, 0.14)';
+        ctx.lineWidth = 2;
+        drawRoundedRectPath(ctx, lblX, lblY, lblW, lblH, 18);
+        ctx.stroke();
+
+        // Vertikale Trennlinie zwischen Fach (links, ~68%) und Klasse (rechts, ~32%)
+        const splitX = lblX + 510;
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.55)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(splitX, lblY + 22);
+        ctx.lineTo(splitX, lblY + lblH - 22);
+        ctx.stroke();
+
+        // Mikro-Labels "FACH" und "KLASSE"
+        ctx.fillStyle = '#64748b';
+        ctx.font = '700 18px system-ui, -apple-system, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillText('FACH', lblX + 28, lblY + 22);
+        ctx.fillText('KLASSE', splitX + 24, lblY + 22);
+
+        // Schreiblinien
+        const lineY = lblY + 132;
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(lblX + 28, lineY);
+        ctx.lineTo(splitX - 24, lineY);
+        ctx.moveTo(splitX + 24, lineY);
+        ctx.lineTo(lblX + lblW - 28, lineY);
+        ctx.stroke();
+
+        // Optional vorausgefüllte Werte für Fach und Klasse
+        ctx.fillStyle = '#0f172a';
+        ctx.font = '700 40px system-ui, -apple-system, sans-serif';
+        ctx.textBaseline = 'bottom';
+        if (cov.subject) {
+            ctx.fillText(String(cov.subject), lblX + 28, lineY - 8, splitX - lblX - 56);
+        }
+        if (cov.className) {
+            ctx.fillText(String(cov.className), splitX + 24, lineY - 8, lblX + lblW - splitX - 52);
+        }
     }
 
     // Prozeduraler Vektor-Generator für Papierfarbe, Lineaturen & Heft-Cover
@@ -1009,6 +1367,24 @@
         // 1. Prüfe ob es ein Heft-Cover ist
         if (pageMeta.isCover || tpl.startsWith('cover_')) {
             const cov = (notebookMeta && notebookMeta.coverStyle) ? notebookMeta.coverStyle : {};
+            const pattern = cov.pattern || 'school_label';
+            const coverImageSrc = COVER_IMAGE_PRESETS[tpl] || (pageMeta.isCover ? cov.coverImage : null);
+            if (coverImageSrc) {
+                const coverImg = await loadCoverImage(coverImageSrc);
+                if (coverImg && coverImg.naturalWidth > 0 && coverImg.naturalHeight > 0) {
+                    const ratio = Math.max(PAGE_WIDTH / coverImg.naturalWidth, PAGE_HEIGHT / coverImg.naturalHeight);
+                    const drawW = coverImg.naturalWidth * ratio;
+                    const drawH = coverImg.naturalHeight * ratio;
+                    const drawX = (PAGE_WIDTH - drawW) / 2;
+                    const drawY = (PAGE_HEIGHT - drawH) / 2;
+                    ctx.drawImage(coverImg, drawX, drawY, drawW, drawH);
+                    if (pattern === 'school_label') {
+                        drawTopSubjectClassLabel(ctx, cov);
+                    }
+                    ctx.restore();
+                    return;
+                }
+            }
             let bg = cov.bgColor || '#88b378';
             let spine = cov.spineColor || '#a3c995';
             if (tpl === 'cover_ocean') { bg = '#2b579a'; spine = '#4a78c2'; }
@@ -1034,7 +1410,6 @@
             ctx.stroke();
 
             // Optionales MINT-Grid oder Schulheft-Etikett
-            const pattern = cov.pattern || 'school_label';
             if (pattern === 'mint_grid') {
                 ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
                 ctx.lineWidth = 1;
@@ -1880,9 +2255,14 @@
         viewport.addEventListener('pointermove', onViewportPointerMove, { passive: false });
         window.addEventListener('pointerup', onViewportPointerUp, { passive: false });
         window.addEventListener('pointercancel', onViewportPointerCancel, { passive: false });
-        window.addEventListener('resize', () => { cachedCanvasRect = null; });
+        window.addEventListener('resize', () => {
+            cachedCanvasRect = null;
+            if (AppState.currentNotebook) {
+                applyViewportTransform();
+            }
+        });
 
-        // Mausrad-Zoom / Scrollen am PC
+        // Mausrad-Zoom / Durchgängiges Scrollen am PC
         viewport.addEventListener('wheel', (e) => {
             e.preventDefault();
             if (e.ctrlKey) {
@@ -1896,18 +2276,22 @@
                 applyViewportTransform();
             }
         }, { passive: false });
+
+        initCanvasScrollbar();
     }
 
     function onViewportPointerDown(e) {
-        // Ignoriere Klicks auf eingebettete HTML-Editoren (Inline-Text / Lineal / Lasso- & Bild-Menü / Labor-Panels / Widgets)
+        // Ignoriere Klicks auf eingebettete HTML-Editoren (Inline-Text / Lineal / Lasso- & Bild-Menü / Labor-Panels / Widgets / Scrollbalken)
         if (e.target.closest('.inline-text-editor-wrap') ||
             e.target.closest('.lasso-floating-bar') ||
             e.target.closest('.floating-page-badge') ||
+            e.target.closest('.canvas-scrollbar') ||
             e.target.closest('.zoom-controls') ||
             e.target.closest('.interactive-ruler') ||
             e.target.closest('.interactive-geodreieck') ||
             e.target.closest('.interactive-compass') ||
             e.target.closest('.lab-floating-panel') ||
+            e.target.closest('.sticker-picker-popover') ||
             e.target.closest('.classroom-widget') ||
             e.target.closest('.widget-menu-popover')) {
             return;
@@ -1988,6 +2372,8 @@
 
         e.preventDefault();
         activatePalmShield();
+        // Falls der Nutzer direkt auf eine sichtbare Nachbarseite im Scroll-Stack tippt/schreibt, sofort umschalten
+        ensurePageActiveAtClientY(e.clientY);
         refreshCanvasRectCache();
 
         // Laufende Touch-Gesten sofort abbrechen, sobald der Stift aufsetzt
@@ -2714,25 +3100,148 @@
         });
     }
 
+    function getScrollBounds() {
+        const vh = (DOM.canvasViewport && DOM.canvasViewport.clientHeight) || (window.innerHeight - 110);
+        const zoom = Math.max(0.1, AppState.viewZoom);
+        const totalScaledH = (getTotalDocumentHeight() + 24 + 80) * zoom;
+        if (totalScaledH <= vh) {
+            const centered = (vh - PAGE_HEIGHT * zoom) * 0.5 - 24 * zoom;
+            const maxPanY = Math.max(40, centered + 80);
+            const minPanY = Math.min(-40, centered - 80);
+            return { minPanY, maxPanY, totalScaledH, vh, scrollableRange: Math.max(0, maxPanY - minPanY), fitsInViewport: true };
+        }
+        const maxPanY = 24;
+        const minPanY = vh - totalScaledH;
+        return { minPanY, maxPanY, totalScaledH, vh, scrollableRange: Math.max(0, maxPanY - minPanY), fitsInViewport: false };
+    }
+
+    function clampViewPanY() {
+        const bounds = getScrollBounds();
+        if (AppState.viewPanY > bounds.maxPanY) AppState.viewPanY = bounds.maxPanY;
+        if (AppState.viewPanY < bounds.minPanY) AppState.viewPanY = bounds.minPanY;
+        return bounds;
+    }
+
+    function updateCanvasScrollbar() {
+        if (!DOM.canvasScrollbar || !DOM.canvasScrollbarTrack || !DOM.canvasScrollbarThumb) return;
+        if (!AppState.currentNotebook) {
+            DOM.canvasScrollbar.classList.add('is-hidden');
+            return;
+        }
+        const bounds = getScrollBounds();
+        const showBar = !bounds.fitsInViewport && bounds.scrollableRange > 4;
+        DOM.canvasScrollbar.classList.toggle('is-hidden', !showBar);
+        if (!showBar) return;
+
+        const trackH = DOM.canvasScrollbarTrack.clientHeight || Math.max(120, bounds.vh - 76);
+        const visibleRatio = Math.max(0.06, Math.min(1, bounds.vh / Math.max(1, bounds.totalScaledH)));
+        const thumbH = Math.max(42, Math.round(trackH * visibleRatio));
+        const maxThumbTop = Math.max(0, trackH - thumbH);
+
+        const scrollRatio = bounds.scrollableRange > 0
+            ? Math.max(0, Math.min(1, (bounds.maxPanY - AppState.viewPanY) / bounds.scrollableRange))
+            : 0;
+        const thumbTop = Math.round(scrollRatio * maxThumbTop);
+
+        DOM.canvasScrollbarThumb.style.height = thumbH + 'px';
+        DOM.canvasScrollbarThumb.style.transform = `translateY(${thumbTop}px)`;
+        DOM.canvasScrollbar.setAttribute('aria-valuenow', String(Math.round(scrollRatio * 100)));
+
+        if (DOM.canvasScrollbarTooltip) {
+            const { center } = getVisiblePageRange();
+            const total = getPageCount();
+            DOM.canvasScrollbarTooltip.textContent = `Seite ${center + 1} / ${total}`;
+            DOM.canvasScrollbarTooltip.style.top = Math.round(thumbTop + thumbH * 0.5) + 'px';
+        }
+    }
+
+    function initCanvasScrollbar() {
+        const bar = DOM.canvasScrollbar;
+        const track = DOM.canvasScrollbarTrack;
+        const thumb = DOM.canvasScrollbarThumb;
+        const tooltip = DOM.canvasScrollbarTooltip;
+        if (!bar || !track || !thumb || bar.dataset.initialized === '1') return;
+        bar.dataset.initialized = '1';
+
+        const applyScrollFromThumbTop = (desiredThumbTop, thumbH, trackH) => {
+            const maxThumbTop = Math.max(1, trackH - thumbH);
+            const clampedTop = Math.max(0, Math.min(maxThumbTop, desiredThumbTop));
+            const ratio = clampedTop / maxThumbTop;
+            const bounds = getScrollBounds();
+            AppState.viewPanY = bounds.maxPanY - ratio * bounds.scrollableRange;
+            applyViewportTransform();
+        };
+
+        bar.addEventListener('pointerdown', (e) => {
+            if (!AppState.currentNotebook) return;
+            e.preventDefault();
+            e.stopPropagation();
+
+            const trackRect = track.getBoundingClientRect();
+            const thumbRect = thumb.getBoundingClientRect();
+            const thumbH = thumbRect.height || 42;
+            const trackH = trackRect.height || 1;
+            const clickedOnThumb = (e.target === thumb);
+            const grabOffset = clickedOnThumb ? (e.clientY - thumbRect.top) : (thumbH * 0.5);
+
+            _scrollbarDragState = {
+                pointerId: e.pointerId,
+                grabOffset,
+                thumbH,
+                trackTop: trackRect.top,
+                trackH
+            };
+
+            bar.classList.add('is-dragging');
+            if (tooltip) tooltip.classList.remove('hidden');
+            try { bar.setPointerCapture(e.pointerId); } catch (_) {}
+
+            if (!clickedOnThumb) {
+                applyScrollFromThumbTop(e.clientY - trackRect.top - grabOffset, thumbH, trackH);
+            }
+        }, { passive: false });
+
+        bar.addEventListener('pointermove', (e) => {
+            if (!_scrollbarDragState || e.pointerId !== _scrollbarDragState.pointerId) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const desiredTop = e.clientY - _scrollbarDragState.trackTop - _scrollbarDragState.grabOffset;
+            applyScrollFromThumbTop(desiredTop, _scrollbarDragState.thumbH, _scrollbarDragState.trackH);
+        }, { passive: false });
+
+        const endScrollbarDrag = (e) => {
+            if (!_scrollbarDragState || e.pointerId !== _scrollbarDragState.pointerId) return;
+            _scrollbarDragState = null;
+            bar.classList.remove('is-dragging');
+            if (tooltip) tooltip.classList.add('hidden');
+            try { bar.releasePointerCapture(e.pointerId); } catch (_) {}
+            syncVisiblePreviewPages();
+            syncActivePageFromScroll();
+        };
+
+        bar.addEventListener('pointerup', endScrollbarDrag);
+        bar.addEventListener('pointercancel', endScrollbarDrag);
+    }
+
     function fitPageToViewport(force = false) {
         if (AppState.isZoomLocked && !force) return;
         const vw = DOM.canvasViewport.clientWidth || window.innerWidth - 260;
         const vh = DOM.canvasViewport.clientHeight || window.innerHeight - 110;
-        const scaleW = (vw - 48) / PAGE_WIDTH;
+        const scaleW = (vw - 64) / PAGE_WIDTH;
         const scaleH = (vh - 48) / PAGE_HEIGHT;
         AppState.viewZoom = Math.max(0.4, Math.min(1.35, Math.min(scaleW, scaleH)));
         AppState.viewPanX = (PAGE_WIDTH * (1 - AppState.viewZoom)) / 2;
-        AppState.viewPanY = 0;
+        AppState.viewPanY = -getPageTop(AppState.currentPageIndex) * AppState.viewZoom;
         applyViewportTransform();
     }
 
     function fitPageToWidth() {
         if (AppState.isZoomLocked) return;
         const vw = DOM.canvasViewport.clientWidth || window.innerWidth - 260;
-        const scaleW = (vw - 32) / PAGE_WIDTH;
+        const scaleW = (vw - 56) / PAGE_WIDTH;
         AppState.viewZoom = Math.max(0.35, Math.min(3.0, scaleW));
         AppState.viewPanX = (PAGE_WIDTH * (1 - AppState.viewZoom)) / 2;
-        AppState.viewPanY = 0;
+        AppState.viewPanY = -getPageTop(AppState.currentPageIndex) * AppState.viewZoom;
         applyViewportTransform();
     }
 
@@ -2743,23 +3252,32 @@
 
     function centerPageVertically() {
         const vh = DOM.canvasViewport.clientHeight || window.innerHeight - 110;
-        AppState.viewPanY = (vh - PAGE_HEIGHT * AppState.viewZoom) / 2 - 24 * AppState.viewZoom;
+        const pageTop = getPageTop(AppState.currentPageIndex);
+        AppState.viewPanY = (vh - PAGE_HEIGHT * AppState.viewZoom) / 2 - (24 + pageTop) * AppState.viewZoom;
         applyViewportTransform();
     }
 
     function setZoom(newZoom) {
         if (AppState.isZoomLocked) return;
-        AppState.viewZoom = Math.max(0.35, Math.min(3.0, newZoom));
+        const vh = (DOM.canvasViewport && DOM.canvasViewport.clientHeight) || (window.innerHeight - 110);
+        const oldZoom = Math.max(0.1, AppState.viewZoom);
+        const clampedZoom = Math.max(0.35, Math.min(3.0, newZoom));
+        const centerDocY = (vh * 0.5 - AppState.viewPanY) / oldZoom;
+        AppState.viewZoom = clampedZoom;
+        AppState.viewPanY = vh * 0.5 - centerDocY * clampedZoom;
         applyViewportTransform();
     }
 
     function applyViewportTransform() {
+        clampViewPanY();
         DOM.transformStage.style.transform = `translate(${AppState.viewPanX}px, ${AppState.viewPanY}px) scale(${AppState.viewZoom})`;
         cachedCanvasRect = null;
         const readout = document.getElementById('btn-zoom-reset');
         if (readout) {
             readout.textContent = Math.round(AppState.viewZoom * 100) + '%';
         }
+        updateCanvasScrollbar();
+        scheduleScrollSync();
     }
 
     // =========================================================================
@@ -4481,6 +4999,7 @@
     // Linke Thumbnail-Seitenleiste (2-spaltiges Grid mit Live-Miniaturansichten)
     async function renderSidebarThumbnails() {
         if (!AppState.currentNotebook) return;
+        rebuildPagesStack();
         DOM.thumbnailsGrid.innerHTML = '';
 
         for (let idx = 0; idx < AppState.currentNotebook.pages.length; idx++) {
@@ -4535,6 +5054,11 @@
         if (pData) {
             await renderPageObjectsToContext(tCtx, tCanvas.width, tCanvas.height, pData);
         }
+        if (pageIndex === AppState.currentPageIndex) {
+            snapshotActivePageToPreview(pageIndex);
+        } else {
+            _previewRenderedPages.delete(pMeta.id);
+        }
     }
 
     function highlightActiveThumbnail() {
@@ -4582,7 +5106,8 @@
         }
 
         await saveNotebookMeta();
-        await selectPage(AppState.currentPageIndex);
+        rebuildPagesStack(true);
+        await selectPage(AppState.currentPageIndex, { scrollToPage: true });
         renderSidebarThumbnails();
     }
 
@@ -4610,7 +5135,8 @@
         };
         AppState.currentNotebook.pages.splice(AppState.currentPageIndex + 1, 0, newPageMeta);
         await saveNotebookMeta();
-        await selectPage(AppState.currentPageIndex + 1);
+        rebuildPagesStack(true);
+        await selectPage(AppState.currentPageIndex + 1, { scrollToPage: true });
         renderSidebarThumbnails();
     }
 
@@ -5820,7 +6346,10 @@
             const preset = activeCov ? activeCov.dataset.coverPreset : 'sage';
             const bgColor = activeCov ? activeCov.dataset.bg : '#88b378';
             const spineColor = activeCov ? activeCov.dataset.spine : '#a3c995';
+            const coverImage = activeCov ? (activeCov.dataset.coverImage || null) : null;
             const pattern = document.getElementById('nb-cover-pattern').value || 'school_label';
+            const subject = (document.getElementById('nb-input-subject')?.value || '').trim();
+            const className = (document.getElementById('nb-input-class')?.value || '').trim();
             const activePaperCol = document.querySelector('#nb-paper-color-choices .paper-color-btn.active');
             const paperColor = activePaperCol ? activePaperCol.dataset.paperColor : '#fbf8ee';
             const activeTpl = document.querySelector('#nb-template-grid .template-card.active');
@@ -5836,7 +6365,10 @@
                     preset,
                     bgColor,
                     spineColor,
+                    coverImage,
                     pattern,
+                    subject,
+                    className,
                     labelTitle: title
                 }
             });
@@ -5887,7 +6419,24 @@
 
         // Papier-Vorlage der aktuellen Seite ändern
         document.getElementById('btn-paper-template').addEventListener('click', () => {
+            const currentPattern = AppState.currentNotebook?.coverStyle?.pattern || 'school_label';
+            document.querySelectorAll('#page-cover-pattern-choices .paper-color-btn').forEach(b => {
+                b.classList.toggle('active', b.dataset.pageCoverPattern === currentPattern);
+            });
             document.getElementById('page-template-modal').classList.remove('hidden');
+        });
+        document.querySelectorAll('#page-cover-pattern-choices .paper-color-btn').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                document.querySelectorAll('#page-cover-pattern-choices .paper-color-btn').forEach(b => b.classList.remove('active'));
+                btn.classList.add('active');
+                if (!AppState.currentNotebook) return;
+                const cov = AppState.currentNotebook.coverStyle || {};
+                cov.pattern = btn.dataset.pageCoverPattern || 'school_label';
+                AppState.currentNotebook.coverStyle = cov;
+                await renderCurrentPageFull();
+                await updateSingleThumbnail(AppState.currentPageIndex);
+                await saveNotebookMeta();
+            });
         });
         document.querySelectorAll('#page-paper-color-choices .paper-color-btn').forEach(btn => {
             btn.addEventListener('click', async () => {
@@ -5906,6 +6455,13 @@
                 const tpl = card.dataset.pageTpl;
                 pMeta.paperTemplate = tpl;
                 pMeta.isCover = tpl.startsWith('cover_');
+                if (AppState.currentPageIndex === 0 && pMeta.isCover && AppState.currentNotebook) {
+                    const preset = tpl.replace(/^cover_/, '');
+                    const cov = AppState.currentNotebook.coverStyle || {};
+                    cov.preset = preset;
+                    cov.coverImage = COVER_IMAGE_PRESETS[tpl] || null;
+                    AppState.currentNotebook.coverStyle = cov;
+                }
                 await renderCurrentPageFull();
                 await updateSingleThumbnail(AppState.currentPageIndex);
                 await saveNotebookMeta();
@@ -5918,6 +6474,84 @@
             DOM.rulerEl.classList.toggle('hidden', !AppState.ruler.visible);
             e.currentTarget.classList.toggle('active', AppState.ruler.visible);
             updateRulerTransform();
+        });
+
+        // Unterrichts-Sticker Katalog ein-/ausblenden & Sticker als Bild auf die Seite einfügen
+        const btnToggleStickers = document.getElementById('btn-toggle-stickers');
+        const stickerPopover = document.getElementById('sticker-picker-popover');
+        const btnCloseStickers = document.getElementById('btn-close-sticker-picker');
+
+        function setStickerPopoverOpen(open) {
+            if (!stickerPopover) return;
+            stickerPopover.classList.toggle('hidden', !open);
+            if (btnToggleStickers) btnToggleStickers.classList.toggle('active', open);
+        }
+
+        if (btnToggleStickers && stickerPopover) {
+            btnToggleStickers.addEventListener('click', (e) => {
+                e.stopPropagation();
+                setStickerPopoverOpen(stickerPopover.classList.contains('hidden'));
+            });
+        }
+
+        if (btnCloseStickers) {
+            btnCloseStickers.addEventListener('click', (e) => {
+                e.stopPropagation();
+                setStickerPopoverOpen(false);
+            });
+        }
+
+        document.querySelectorAll('.sticker-card-btn').forEach((btn) => {
+            btn.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                const src = btn.dataset.stickerSrc;
+                const label = btn.dataset.stickerLabel || 'Sticker';
+                const pageData = getCurrentPageData();
+                if (!src || !pageData) return;
+
+                try {
+                    const imgEl = await loadImageAsset(src);
+                    const natW = (imgEl && imgEl.naturalWidth) ? imgEl.naturalWidth : 320;
+                    const natH = (imgEl && imgEl.naturalHeight) ? imgEl.naturalHeight : 320;
+
+                    const targetW = 210;
+                    const targetH = targetW * (natH / Math.max(1, natW));
+
+                    // Im aktuell sichtbaren Bereich des Viewports platzieren
+                    const vpRect = DOM.canvasViewport.getBoundingClientRect();
+                    const centerPt = clientToPageCoordsRaw(
+                        vpRect.left + vpRect.width * 0.5,
+                        vpRect.top + vpRect.height * 0.45
+                    );
+                    const x = Math.max(20, Math.min(PAGE_WIDTH - targetW - 20, centerPt.x - targetW * 0.5));
+                    const y = Math.max(20, Math.min(PAGE_HEIGHT - targetH - 20, centerPt.y - targetH * 0.5));
+
+                    saveHistorySnapshot();
+                    const newSticker = {
+                        id: 'img_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+                        url: src,
+                        fileName: src.split('/').pop(),
+                        x,
+                        y,
+                        w: targetW,
+                        h: targetH,
+                        rotation: 0
+                    };
+                    if (!Array.isArray(pageData.images)) pageData.images = [];
+                    pageData.images.push(newSticker);
+
+                    AppState.selectedImageId = newSticker.id;
+                    setActiveTool('image');
+                    setStickerPopoverOpen(false);
+                    await redrawMainCanvas();
+                    drawUIOverlay();
+                    triggerPageAutoSave();
+                    scheduleThumbnailRefresh(AppState.currentPageIndex);
+                    showCanvasToast(`Sticker „${label}“ eingefügt – zum Verschieben, Skalieren & Drehen antippen ✓`);
+                } catch (err) {
+                    showCanvasToast('Sticker konnte nicht geladen werden.');
+                }
+            });
         });
 
         // Interaktives Geodreieck ein-/ausblenden
