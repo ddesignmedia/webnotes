@@ -11,7 +11,7 @@
     <meta name="theme-color" content="#2b579a">
     <meta name="format-detection" content="telephone=no">
     <title>WebNotes – Tafelheft &amp; Notizen</title>
-    <link rel="stylesheet" href="style.css?v=20261123_5">
+    <link rel="stylesheet" href="style.css?v=20261205_6">
 </head>
 <body class="no-select">
 
@@ -571,26 +571,103 @@
                             </button>
                         </div>
 
-                        <!-- Inline Textfeld-Editor (für Textboxen & Sprechblasen) -->
-                        <div id="inline-text-editor-wrap" class="inline-text-editor-wrap hidden">
-                            <div class="inline-text-toolbar">
-                                <select id="text-font-size" class="text-tool-select" title="Schriftgröße">
-                                    <option value="18">Klein (18px)</option>
-                                    <option value="24" selected>Normal (24px)</option>
-                                    <option value="32">Groß (32px)</option>
-                                    <option value="44">Überschrift (44px)</option>
-                                </select>
-                                <label class="text-tool-check">
-                                    <input type="checkbox" id="text-has-box"> Rahmen
-                                </label>
-                                <label class="text-tool-check">
-                                    <input type="checkbox" id="text-has-Bubble"> Sprechblase
-                                </label>
-                                <button type="button" id="btn-text-commit" class="text-commit-btn">Übernehmen ✓</button>
+                        <!-- Inline Rich-Text-Box auf der Seite (nur Eingabefeld + Drag- & Resize-Griffe; Toolbar schwebt unskaliert oben) -->
+                        <div id="inline-text-editor-wrap" class="inline-text-editor-wrap palm-shield-zone hidden">
+                            <div id="rte-drag-handle" class="rte-box-header" title="Textfeld verschieben">
+                                <span class="rte-drag-dots">⋮⋮</span>
+                                <span class="rte-box-hint">Verschieben</span>
                             </div>
-                            <textarea id="inline-text-area" class="inline-text-area" placeholder="Text eingeben..."></textarea>
+                            <div id="rte-postit-header" class="rte-postit-header hidden">
+                                <input type="text" id="text-postit-title" class="rte-postit-title-input" placeholder="Kopfzeile (z. B. Achtung, Notiz, Merke…)" value="Notiz">
+                                <div class="rte-postit-presets">
+                                    <button type="button" class="rte-postit-chip" data-postit-preset="Notiz">Notiz</button>
+                                    <button type="button" class="rte-postit-chip" data-postit-preset="Achtung">Achtung</button>
+                                    <button type="button" class="rte-postit-chip" data-postit-preset="Merke">Merke</button>
+                                    <button type="button" class="rte-postit-chip" data-postit-preset="Tipp">Tipp</button>
+                                </div>
+                            </div>
+                            <div id="inline-text-area" class="inline-text-area" contenteditable="true" spellcheck="true" data-placeholder="Notiz eingeben… (Strg+Enter zum Übernehmen)"></div>
+                            <div id="rte-resize-handle" class="rte-resize-handle" title="Größe ändern"></div>
                         </div>
                         </div>
+                    </div>
+                </div>
+
+                <!-- Schwebende Rich-Text-Formatierungsleiste (unskaliert im Viewport, immer gut lesbar & bedienbar) -->
+                <div id="rich-text-floating-toolbar" class="rich-text-floating-toolbar palm-shield-zone hidden">
+                    <div class="inline-text-toolbar-row">
+                        <select id="text-font-family" class="text-tool-select" title="Schriftart">
+                            <option value="sans" selected>Sans</option>
+                            <option value="serif">Serif</option>
+                            <option value="mono">Mono</option>
+                        </select>
+                        <select id="text-font-size" class="text-tool-select" title="Schriftgröße">
+                            <option value="18">18 px</option>
+                            <option value="22">22 px</option>
+                            <option value="24">24 px</option>
+                            <option value="28">28 px</option>
+                            <option value="32" selected>32 px</option>
+                            <option value="38">38 px</option>
+                            <option value="44">44 px</option>
+                            <option value="52">52 px</option>
+                            <option value="64">64 px</option>
+                        </select>
+                        <span class="rte-sep"></span>
+                        <button type="button" class="rte-btn" data-rte-cmd="bold" title="Fett (Strg+B)"><strong>B</strong></button>
+                        <button type="button" class="rte-btn" data-rte-cmd="italic" title="Kursiv (Strg+I)"><em>I</em></button>
+                        <button type="button" class="rte-btn" data-rte-cmd="underline" title="Unterstrichen (Strg+U)"><u>U</u></button>
+                        <button type="button" class="rte-btn" data-rte-cmd="strikeThrough" title="Durchgestrichen"><s>S</s></button>
+                        <button type="button" class="rte-btn" id="btn-text-hilite" title="Gelb hervorheben">🖍</button>
+                        <span class="rte-sep"></span>
+                        <div class="rte-color-group" title="Schriftfarbe">
+                            <button type="button" class="rte-color-dot" data-rte-color="#111827" style="background:#111827;" title="Schwarz"></button>
+                            <button type="button" class="rte-color-dot" data-rte-color="#1d4ed8" style="background:#1d4ed8;" title="Blau"></button>
+                            <button type="button" class="rte-color-dot" data-rte-color="#dc2626" style="background:#dc2626;" title="Rot"></button>
+                            <button type="button" class="rte-color-dot" data-rte-color="#15803d" style="background:#15803d;" title="Grün"></button>
+                            <button type="button" class="rte-color-dot" data-rte-color="#d97706" style="background:#d97706;" title="Orange"></button>
+                            <input type="color" id="text-fore-color" class="rte-color-picker" value="#111827" title="Eigene Schriftfarbe">
+                        </div>
+                        <span class="rte-sep"></span>
+                        <button type="button" id="btn-text-cancel" class="text-cancel-btn" title="Abbrechen (Esc)">Abbrechen</button>
+                        <button type="button" id="btn-text-commit" class="text-commit-btn" title="Übernehmen (Strg+Enter)">Übernehmen ✓</button>
+                    </div>
+                    <div class="inline-text-toolbar-row">
+                        <button type="button" class="rte-btn" data-rte-cmd="justifyLeft" title="Linksbündig (Flattersatz links)">
+                            <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><rect x="1" y="2" width="14" height="1.8" rx="0.6"/><rect x="1" y="6" width="9" height="1.8" rx="0.6"/><rect x="1" y="10" width="13" height="1.8" rx="0.6"/><rect x="1" y="14" width="7" height="1.8" rx="0.6"/></svg>
+                        </button>
+                        <button type="button" class="rte-btn" data-rte-cmd="justifyCenter" title="Zentriert">
+                            <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><rect x="1" y="2" width="14" height="1.8" rx="0.6"/><rect x="3.5" y="6" width="9" height="1.8" rx="0.6"/><rect x="1.5" y="10" width="13" height="1.8" rx="0.6"/><rect x="4.5" y="14" width="7" height="1.8" rx="0.6"/></svg>
+                        </button>
+                        <button type="button" class="rte-btn" data-rte-cmd="justifyRight" title="Rechtsbündig (Flattersatz rechts)">
+                            <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><rect x="1" y="2" width="14" height="1.8" rx="0.6"/><rect x="6" y="6" width="9" height="1.8" rx="0.6"/><rect x="2" y="10" width="13" height="1.8" rx="0.6"/><rect x="8" y="14" width="7" height="1.8" rx="0.6"/></svg>
+                        </button>
+                        <button type="button" class="rte-btn" data-rte-cmd="justifyFull" title="Blocksatz">
+                            <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><rect x="1" y="2" width="14" height="1.8" rx="0.6"/><rect x="1" y="6" width="14" height="1.8" rx="0.6"/><rect x="1" y="10" width="14" height="1.8" rx="0.6"/><rect x="1" y="14" width="10" height="1.8" rx="0.6"/></svg>
+                        </button>
+                        <span class="rte-sep"></span>
+                        <button type="button" class="rte-btn" data-rte-cmd="insertUnorderedList" title="Aufzählung (Punkte)">•≡</button>
+                        <button type="button" class="rte-btn" data-rte-cmd="insertOrderedList" title="Nummerierte Liste">1.</button>
+                        <button type="button" class="rte-btn" data-rte-cmd="outdent" title="Einzug verkleinern">⇤</button>
+                        <button type="button" class="rte-btn" data-rte-cmd="indent" title="Einzug vergrößern">⇥</button>
+                        <button type="button" class="rte-btn" data-rte-cmd="removeFormat" title="Formatierung entfernen">Tx</button>
+                        <span class="rte-sep"></span>
+                        <label class="text-tool-check" title="Rahmen um das Textfeld">
+                            <input type="checkbox" id="text-has-box"> Rahmen
+                        </label>
+                        <label class="text-tool-check" title="Als Sprechblase darstellen">
+                            <input type="checkbox" id="text-has-Bubble"> Sprechblase
+                        </label>
+                        <label class="text-tool-check" title="Als Post-it mit breiter Kopfzeile darstellen">
+                            <input type="checkbox" id="text-has-postit"> Post-it
+                        </label>
+                        <select id="text-bg-color" class="text-tool-select" title="Hintergrundfarbe der Box">
+                            <option value="transparent" selected>Kein HG</option>
+                            <option value="#ffffff">Weiß</option>
+                            <option value="#fef9c3">Gelb</option>
+                            <option value="#eff6ff">Blau</option>
+                            <option value="#f0fdf4">Grün</option>
+                            <option value="#fce7f3">Rosa</option>
+                        </select>
                     </div>
                 </div>
 
@@ -849,6 +926,7 @@
 
                     <!-- Bereich: Textfeld-Bearbeitung (nur für Texte) -->
                     <div id="obj-insp-text-section" class="lab-insp-section hidden">
+                        <button type="button" id="btn-obj-open-richtext" class="btn-primary" style="width:100%;margin-bottom:8px;padding:7px 10px;font-size:0.8rem;">✏️ Im Rich-Text-Editor bearbeiten</button>
                         <div class="shape-box-row">
                             <label for="obj-insp-text">Text</label>
                             <textarea id="obj-insp-text" class="obj-insp-textarea" rows="3" placeholder="Text eingeben..."></textarea>
@@ -856,15 +934,25 @@
                         <div class="shape-box-row" style="margin-top:8px;">
                             <label for="obj-insp-fontsize">Schriftgröße</label>
                             <select id="obj-insp-fontsize" class="obj-insp-select">
-                                <option value="18">Klein (18px)</option>
-                                <option value="24">Normal (24px)</option>
-                                <option value="32">Groß (32px)</option>
-                                <option value="44">Überschrift (44px)</option>
+                                <option value="18">18px</option>
+                                <option value="22">22px</option>
+                                <option value="24">24px</option>
+                                <option value="28">28px</option>
+                                <option value="32">Normal (32px)</option>
+                                <option value="38">38px</option>
+                                <option value="44">Groß (44px)</option>
+                                <option value="52">Überschrift (52px)</option>
+                                <option value="64">64px</option>
                             </select>
                         </div>
                         <div class="obj-insp-checks">
                             <label class="text-tool-check"><input type="checkbox" id="obj-insp-hasbox"> Rahmen</label>
                             <label class="text-tool-check"><input type="checkbox" id="obj-insp-hasbubble"> Sprechblase</label>
+                            <label class="text-tool-check"><input type="checkbox" id="obj-insp-haspostit"> Post-it</label>
+                        </div>
+                        <div id="obj-insp-postit-row" class="shape-box-row hidden" style="margin-top:8px;">
+                            <label for="obj-insp-postit-title">Post-it Titel</label>
+                            <input type="text" id="obj-insp-postit-title" class="obj-insp-select" placeholder="z. B. Achtung, Notiz, Merke…">
                         </div>
                     </div>
 
@@ -1416,7 +1504,7 @@
         }
     </script>
     <script src="libs/jspdf.umd.min.js"></script>
-    <script src="app.js?v=20261123_6"></script>
+    <script src="app.js?v=20261205_8"></script>
     <script src="lab.js?v=20261119_7"></script>
     <script src="widgets.js?v=20261123_1"></script>
 </body>

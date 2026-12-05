@@ -3,7 +3,7 @@
 > Digitales Tafel- & Notizheft für den MINT-Unterricht – optimiert für Wacom-Stiftdisplays (Windows) und iPad (Apple Pencil), mit integriertem Labor-Baukasten, Unterrichts-Widgets, PDF-Pipeline und Multi-Device-Sync.
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v0.0.5-informational?style=flat-square" alt="Version v0.0.5">
+  <img src="https://img.shields.io/badge/Version-v0.0.6-informational?style=flat-square" alt="Version v0.0.6">
   <img src="https://img.shields.io/badge/Frontend-Vanilla_HTML5_%2F_CSS3_%2F_JS-F7DF1E?style=flat-square" alt="Vanilla Frontend">
   <img src="https://img.shields.io/badge/Backend-PHP_8.x_(JSON_Flat--File)-777BB4?style=flat-square&logo=php&logoColor=white" alt="PHP 8.x">
   <img src="https://img.shields.io/badge/Dependencies-Zero_External_CDNs-blue?style=flat-square" alt="Zero External CDNs">
@@ -32,8 +32,8 @@ Auf **GitHub Pages** startet Mint-Board automatisch im **lokalen Demo-Modus** (B
 
 ## ✨ Kernfunktionen
 
-* **🖊️ Ultra-Low-Latency Handschrift & Werkzeuge**
-  * Füller, Fineliner, drucksensitiver Stift, Textmarker (mit Offscreen-Puffer ohne Überlagerungs-Artefakte), Radiergummi, Lasso-Auswahl, Formen & Textboxen.
+* **🖊️ Ultra-Low-Latency Handschrift, Rich-Text-Notizen & Werkzeuge**
+  * Füller, Fineliner, drucksensitiver Stift, Textmarker (mit Offscreen-Puffer ohne Überlagerungs-Artefakte), Radiergummi, Lasso-Auswahl, Formen sowie **Rich-Text-Textboxen, Sprechblasen & Post-its** (mit Formatierungsleiste für Tastatur-Notizen).
   * **Geometrie-Werkzeuge im exakten DIN-A4-Maßstab** (`1 cm = 2 Karos`): Interaktives Lineal, Geodreieck (mit Winkelmesser & Kanten-Einrasten an allen 3 Kanten) und Zirkel (Kreisbögen & Vollkreise).
   * Optimiert für Wacom Cintiq / Stiftdisplays unter Windows sowie iPad mit Apple Pencil (inkl. Zoom-Sperre gegen versehentliches Pinch-Zoomen beim Touch-Scrollen).
 * **📚 Schulheft- & Ordner-Verwaltung**
@@ -45,8 +45,8 @@ Auf **GitHub Pages** startet Mint-Board automatisch im **lokalen Demo-Modus** (B
 * **📄 Medien- & PDF-Pipeline**
   * Bilder einfügen per Datei-Dialog, Drag & Drop oder Zwischenablage (`Strg + V` / Snipping Tool).
   * **PDF-Import** (lokal via `pdf.js`) und **300-DPI PDF-Export** (lokal via `jsPDF`).
-* **🔄 Granularer Multi-Device-Sync & Offline-Puffer (`api.php`)**
-  * Atomares JSON-Speichern pro Seite, lokaler `localStorage`-Offline-Puffer bei instabilem Schul-WLAN und Stale-Tab-Konfliktschutz (`409 Conflict` mit Merge-Option).
+* **🔄 Granularer Multi-Device-Sync & IndexedDB-Offline-Cache (`api.php`)**
+  * Atomares JSON-Speichern pro Seite, seitenweises Lazy-Loading auch für sehr große Hefte, lokaler `IndexedDB`-Offline-Cache (ohne 5-MB-`localStorage`-Limit) bei instabilem Schul-WLAN und Stale-Tab-Konfliktschutz (`409 Conflict` mit Merge-Option).
 * **🔒 100 % DSGVO-konform & Zero-CDN**
   * Keine externen Skripte, keine Schriftarten-CDNs, kein Tracking – alle Bibliotheken (`libs/`) liegen lokal.
 
@@ -127,6 +127,13 @@ start "" http://127.0.0.1:8080
 ---
 
 ## 📋 Changelog
+
+### `v0.0.6`
+* **Rich-Text-Editor für Tastatur-Notizen (`T`):** Vollwertiger WYSIWYG-Texteditor mit schwebender, unskalierter Formatierungsleiste für Endgeräte ohne Stift/Touch – unterstützt **Fett, Kursiv, Unterstrichen, Durchgestrichen, Textmarker**, Schriftarten (`Sans`, `Serif`, `Mono`), Schriftgrößen (`18–64 px`, selektiv für Markierung oder ab Cursor), Schriftfarben, Ausrichtung (**Flattersatz links/rechts, Zentriert, Blocksatz**), **Aufzählungs- & nummerierte Listen** (inkl. Einzug & proportionalem Abstand bei großen Schriften), sauberes Einfügen (`Strg+V`) sowie 100 % natives Canvas- & 300-DPI-PDF-Rendering
+* **Post-it-Notizen mit Kopfzeile:** Neue Box-Option *Post-it* (neben *Rahmen* & *Sprechblase*) mit breiter, farblich abgesetzter Kopfzeile für freie Überschriften (inkl. Schnell-Chips *Notiz*, *Achtung*, *Merke*, *Tipp*), 5 Post-it-Farben (Gelb, Blau, Grün, Rosa, Weiß), Schatten und Eselsohr – direkt im Text-Editor und im Objekt-Inspektor bearbeitbar
+* **IndexedDB-Offline-Cache & skalierbares Laden großer Hefte (Fix):** Behebt das 5-MB-`localStorage`-Limit (`QuotaExceededError`), durch das große Hefte nicht mehr geöffnet werden konnten. Der Heft-Cache nutzt jetzt `IndexedDB` (inkl. automatischer Migration alter `localStorage`-Einträge), und sowohl das Öffnen von Heften als auch der 300-DPI-PDF-Export laden Seiten gezielt einzeln nach (`get_notebook` + `get_page`)
+* **Dezenter Punkt-Cursor beim Zeichnen (Fix):** Ersetzt das Fadenkreuz auf der Zeichenfläche durch einen kleinen, unscheinbaren Orientierungspunkt und verhindert das kurzzeitige Aufblitzen des Mauspfeils beim Klicken/Zeichnen (`PointerCapture` auf `canvasViewport`)
+* **Zoom-sicheres Verschieben, Resizing & Textmarkieren (Fix):** Eigene 1:1-Drag-Kopfzeile, Zoom-korrigierter Resize-Griff unten rechts (ohne fehlerhaftes natives CSS-`resize`) und freigegebene Maus-Textauswahl im Rich-Text-Editor
 
 ### `v0.0.5`
 * **Durchgängiges Scrollen & Scrollbalken:** Alle Seiten eines Hefteintrags lassen sich jetzt nahtlos untereinander durchscrollen (Mausrad, 2-Finger-Touch, Maus-Panning sowie neuer griffiger vertikaler Scrollbalken rechts mit Seiten-Anzeige und Direkt-Schreiben auf sichtbare Nachbarseiten)

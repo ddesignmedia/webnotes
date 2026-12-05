@@ -25,6 +25,16 @@
     const HOLD_TO_SNAP_MS = 450;
     const HOLD_RADIUS_PX = 5.0;
     const PALM_SHIELD_COOLDOWN_MS = 500;
+    const SUBTLE_DRAW_CURSOR = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 10 10'%3E%3Ccircle cx='5' cy='5' r='3.2' fill='rgba(15,23,42,0.16)' stroke='rgba(255,255,255,0.85)' stroke-width='1.4'/%3E%3Ccircle cx='5' cy='5' r='2.4' fill='none' stroke='rgba(15,23,42,0.5)' stroke-width='1'/%3E%3C/svg%3E") 5 5, crosshair`;
+
+    function getToolCanvasCursor(toolName) {
+        return toolName === 'select' ? 'default' : SUBTLE_DRAW_CURSOR;
+    }
+
+    function setCanvasCursor(cursorValue) {
+        if (DOM.uiCanvas) DOM.uiCanvas.style.cursor = cursorValue;
+        if (DOM.canvasViewport) DOM.canvasViewport.style.cursor = cursorValue;
+    }
 
     const AppState = {
         authenticated: false,
@@ -159,6 +169,7 @@
 
         //Inline-Text-Editor
         editingTextObj: null,
+        editingExistingTextId: null,
 
         // Auto-Save Debounce
         saveTimers: {}
@@ -232,10 +243,17 @@
         DOM.canvasToast = document.getElementById('canvas-toast');
 
         DOM.inlineTextWrap = document.getElementById('inline-text-editor-wrap');
+        DOM.richTextToolbar = document.getElementById('rich-text-floating-toolbar');
         DOM.inlineTextArea = document.getElementById('inline-text-area');
+        DOM.textFontFamily = document.getElementById('text-font-family');
         DOM.textFontSize = document.getElementById('text-font-size');
+        DOM.textForeColor = document.getElementById('text-fore-color');
+        DOM.textBgColor = document.getElementById('text-bg-color');
         DOM.textHasBox = document.getElementById('text-has-box');
         DOM.textHasBubble = document.getElementById('text-has-Bubble');
+        DOM.textHasPostit = document.getElementById('text-has-postit');
+        DOM.rtePostitHeader = document.getElementById('rte-postit-header');
+        DOM.textPostitTitle = document.getElementById('text-postit-title');
 
         // Initialisiere alle 4 Canvas-Layer in nativer A4-Auflösung (mit DPR-Skalierung)
         setupCanvasLayers();
@@ -626,8 +644,167 @@
         return data;
     }
 
+    // =========================================================================
+    // 3b. INDEXEDDB OFFLINE-CACHE (OHNE 5-MB-LOCALSTORAGE-LIMIT)
+    // =========================================================================
+    const NotebookCacheDB = (() => {
+        const DB_NAME = 'webnotes_offline_cache_v1';
+        const STORE_NAME = 'notebooks';
+        let _dbPromise = null;
+
+        function openDB() {
+            if (_dbPromise) return _dbPromise;
+            if (typeof indexedDB === 'undefined') {
+                return Promise.resolve(null);
+            }
+            _dbPromise = new Promise((resolve) => {
+                try {
+                    const req = indexedDB.open(DB_NAME, 1);
+                    req.onupgradeneeded = () => {
+                        const db = req.result;
+                        if (!db.objectStoreNames.contains(STORE_NAME)) {
+                            db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+                        }
+                    };
+                    req.onsuccess = () => resolve(req.result);
+                    req.onerror = () => {
+                        _dbPromise = null;
+                        resolve(null);
+                    };
+                } catch (_) {
+                    _dbPromise = null;
+                    resolve(null);
+                }
+            });
+            return _dbPromise;
+        }
+
+        function readLegacyLocalStorage(notebookId) {
+            try {
+                const raw = localStorage.getItem('webnotes_nb_' + notebookId);
+                return raw ? JSON.parse(raw) : null;
+            } catch (_) {
+                return null;
+            }
+        }
+
+        async function getNotebook(notebookId) {
+            if (!notebookId) return null;
+            const db = await openDB();
+            if (db) {
+                const fromIdb = await new Promise((resolve) => {
+                    try {
+                        const tx = db.transaction(STORE_NAME, 'readonly');
+                        const req = tx.objectStore(STORE_NAME).get(notebookId);
+                        req.onsuccess = () => resolve(req.result || null);
+                        req.onerror = () => resolve(null);
+                    } catch (_) {
+                        resolve(null);
+                    }
+                });
+                if (fromIdb && fromIdb.meta) {
+                    return { meta: fromIdb.meta, pages: fromIdb.pages || {} };
+                }
+            }
+            return readLegacyLocalStorage(notebookId);
+        }
+
+        async function saveNotebook(notebookId, meta, pages) {
+            if (!notebookId || !meta) return false;
+            const db = await openDB();
+            if (db) {
+                const ok = await new Promise((resolve) => {
+                    try {
+                        const tx = db.transaction(STORE_NAME, 'readwrite');
+                        tx.objectStore(STORE_NAME).put({
+                            id: notebookId,
+                            meta,
+                            pages: pages || {},
+                            updatedAt: Date.now()
+                        });
+                        tx.oncomplete = () => resolve(true);
+                        tx.onerror = () => resolve(false);
+                        tx.onabort = () => resolve(false);
+                    } catch (_) {
+                        resolve(false);
+                    }
+                });
+                if (ok) {
+                    try { localStorage.removeItem('webnotes_nb_' + notebookId); } catch (_) {}
+                    return true;
+                }
+            }
+            // Fallback nur falls IndexedDB nicht verfügbar ist (niemals Fehler werfen)
+            try {
+                localStorage.setItem('webnotes_nb_' + notebookId, JSON.stringify({
+                    meta,
+                    pages: pages || {}
+                }));
+                return true;
+            } catch (_) {
+                return false;
+            }
+        }
+
+        async function deleteNotebook(notebookId) {
+            if (!notebookId) return;
+            try { localStorage.removeItem('webnotes_nb_' + notebookId); } catch (_) {}
+            const db = await openDB();
+            if (!db) return;
+            await new Promise((resolve) => {
+                try {
+                    const tx = db.transaction(STORE_NAME, 'readwrite');
+                    tx.objectStore(STORE_NAME).delete(notebookId);
+                    tx.oncomplete = () => resolve();
+                    tx.onerror = () => resolve();
+                    tx.onabort = () => resolve();
+                } catch (_) {
+                    resolve();
+                }
+            });
+        }
+
+        async function migrateLegacyLocalStorage() {
+            const db = await openDB();
+            if (!db) return;
+            try {
+                const legacyKeys = [];
+                for (let i = 0; i < localStorage.length; i++) {
+                    const k = localStorage.key(i);
+                    if (k && k.startsWith('webnotes_nb_')) {
+                        legacyKeys.push(k);
+                    }
+                }
+                for (const key of legacyKeys) {
+                    const nbId = key.slice('webnotes_nb_'.length);
+                    try {
+                        const raw = localStorage.getItem(key);
+                        if (raw) {
+                            const parsed = JSON.parse(raw);
+                            if (parsed && parsed.meta) {
+                                await saveNotebook(nbId, parsed.meta, parsed.pages || {});
+                                continue;
+                            }
+                        }
+                        localStorage.removeItem(key);
+                    } catch (_) {
+                        try { localStorage.removeItem(key); } catch (__) {}
+                    }
+                }
+            } catch (_) {}
+        }
+
+        return {
+            getNotebook,
+            saveNotebook,
+            deleteNotebook,
+            migrateLegacyLocalStorage
+        };
+    })();
+
     async function checkAuthAndBoot() {
         AppState.authenticated = true;
+        NotebookCacheDB.migrateLegacyLocalStorage();
         await loadDashboard();
     }
 
@@ -650,10 +827,14 @@
             if (res.ok) {
                 AppState.folders = res.folders || [];
                 AppState.notebooks = res.notebooks || [];
-                localStorage.setItem('webnotes_dashboard_cache', JSON.stringify({
-                    folders: AppState.folders,
-                    notebooks: AppState.notebooks
-                }));
+                try {
+                    localStorage.setItem('webnotes_dashboard_cache', JSON.stringify({
+                        folders: AppState.folders,
+                        notebooks: AppState.notebooks
+                    }));
+                } catch (storageErr) {
+                    console.warn('Dashboard-Cache konnte nicht in localStorage gespeichert werden:', storageErr);
+                }
                 setSyncStatus('saved', 'Gespeichert ✓');
                 renderDashboard();
             }
@@ -921,28 +1102,37 @@
     // =========================================================================
     async function openNotebook(notebookId, pageIndex = 0) {
         setSyncStatus('saving', 'Lädt Heft...');
+        const cachedNotebook = await NotebookCacheDB.getNotebook(notebookId);
+        let loadedFromServer = false;
         try {
-            const res = await apiCall('get_all_pages', { notebookId }, 'GET');
+            // Nur Metadaten laden (skaliert auch bei sehr großen Heften mit vielen Seiten);
+            // einzelne Seiten werden bei Bedarf nachgeladen und in IndexedDB gecacht.
+            const res = await apiCall('get_notebook', { notebookId }, 'GET');
             if (res.ok && res.meta) {
                 AppState.currentNotebook = res.meta;
-                AppState.pagesCache = res.pages || {};
-                localStorage.setItem('webnotes_nb_' + notebookId, JSON.stringify({
-                    meta: AppState.currentNotebook,
-                    pages: AppState.pagesCache
-                }));
+                const hydratedPages = {};
+                const cachedPages = (cachedNotebook && cachedNotebook.pages) ? cachedNotebook.pages : {};
+                (res.meta.pages || []).forEach(pMeta => {
+                    const cp = cachedPages[pMeta.id];
+                    if (cp && (Number(cp.lastModified) || 0) >= (Number(pMeta.lastModified) || 0)) {
+                        hydratedPages[pMeta.id] = cp;
+                    }
+                });
+                AppState.pagesCache = hydratedPages;
+                loadedFromServer = true;
+                NotebookCacheDB.saveNotebook(notebookId, AppState.currentNotebook, AppState.pagesCache);
                 setSyncStatus('saved', 'Gespeichert ✓');
             } else {
                 throw new Error(res.error || 'Heft konnte nicht geladen werden');
             }
         } catch (err) {
-            // Offline-Fallback aus localStorage
-            const cached = localStorage.getItem('webnotes_nb_' + notebookId);
-            if (cached) {
-                const parsed = JSON.parse(cached);
-                AppState.currentNotebook = parsed.meta;
-                AppState.pagesCache = parsed.pages || {};
+            // Offline-Fallback aus IndexedDB (bzw. Legacy-localStorage)
+            if (cachedNotebook && cachedNotebook.meta) {
+                AppState.currentNotebook = cachedNotebook.meta;
+                AppState.pagesCache = cachedNotebook.pages || {};
                 setSyncStatus('offline', 'Offline-Puffer!');
             } else {
+                console.error('Heft konnte nicht geladen werden:', err);
                 alert('Heft konnte nicht geladen werden.');
                 return;
             }
@@ -960,6 +1150,9 @@
         rebuildPagesStack(true);
         fitPageToViewport(true);
         await selectPage(AppState.currentPageIndex, { scrollToPage: true });
+        if (loadedFromServer) {
+            NotebookCacheDB.saveNotebook(notebookId, AppState.currentNotebook, AppState.pagesCache);
+        }
         renderSidebarThumbnails();
     }
 
@@ -1047,20 +1240,35 @@
         syncVisiblePreviewPages();
     }
 
+    let _cacheSaveTimer = null;
+    function scheduleNotebookCacheSave() {
+        if (!AppState.currentNotebook) return;
+        const nbId = AppState.currentNotebook.id;
+        if (_cacheSaveTimer) clearTimeout(_cacheSaveTimer);
+        _cacheSaveTimer = setTimeout(() => {
+            _cacheSaveTimer = null;
+            if (AppState.currentNotebook && AppState.currentNotebook.id === nbId) {
+                NotebookCacheDB.saveNotebook(nbId, AppState.currentNotebook, AppState.pagesCache);
+            }
+        }, 400);
+    }
+
     async function ensurePageDataLoaded(pageMeta) {
         if (!pageMeta || !AppState.currentNotebook) return null;
         if (AppState.pagesCache[pageMeta.id]) return AppState.pagesCache[pageMeta.id];
         if (_pageFetchPromises.has(pageMeta.id)) {
             return _pageFetchPromises.get(pageMeta.id);
         }
+        const expectedNbId = AppState.currentNotebook.id;
         const p = (async () => {
             try {
                 const res = await apiCall('get_page', {
-                    notebookId: AppState.currentNotebook.id,
+                    notebookId: expectedNbId,
                     pageId: pageMeta.id
                 }, 'GET');
-                if (res.ok && res.page) {
+                if (res.ok && res.page && AppState.currentNotebook && AppState.currentNotebook.id === expectedNbId) {
                     AppState.pagesCache[pageMeta.id] = res.page;
+                    scheduleNotebookCacheSave();
                 }
             } catch (_) {}
             return AppState.pagesCache[pageMeta.id] || null;
@@ -1873,11 +2081,643 @@
         ctx.closePath();
     }
 
-    function drawTextObject(ctx, t) {
-        if (!t || !t.text) return;
+    function getTextFontFamilyStack(familyKey) {
+        if (familyKey === 'serif') return 'Georgia, "Times New Roman", Times, serif';
+        if (familyKey === 'mono') return 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+        return 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    }
+
+    function sanitizeRichHtml(rawHtml) {
+        const container = document.createElement('div');
+        container.innerHTML = rawHtml || '';
+        const allowedTags = new Set([
+            'B', 'STRONG', 'I', 'EM', 'U', 'S', 'STRIKE', 'DEL',
+            'SPAN', 'FONT', 'P', 'DIV', 'BR', 'UL', 'OL', 'LI',
+            'BLOCKQUOTE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'SUB', 'SUP'
+        ]);
+        const allowedStyles = new Set([
+            'color', 'background-color', 'font-size', 'font-weight',
+            'font-style', 'text-decoration', 'text-align', 'font-family',
+            'margin-left', 'padding-left'
+        ]);
+
+        function cleanNode(node) {
+            if (node.nodeType === Node.TEXT_NODE) return;
+            if (node.nodeType !== Node.ELEMENT_NODE) {
+                node.remove();
+                return;
+            }
+            const tag = node.tagName.toUpperCase();
+            if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'IFRAME' || tag === 'OBJECT') {
+                node.remove();
+                return;
+            }
+            // Kinder zuerst rekursiv säubern
+            Array.from(node.childNodes).forEach(cleanNode);
+
+            if (!allowedTags.has(tag)) {
+                const parent = node.parentNode;
+                if (parent) {
+                    while (node.firstChild) parent.insertBefore(node.firstChild, node);
+                    node.remove();
+                }
+                return;
+            }
+
+            // Attribute filtern
+            const keepAttrs = {};
+            if (tag === 'FONT') {
+                if (node.getAttribute('color')) keepAttrs.color = node.getAttribute('color');
+                if (node.getAttribute('size')) keepAttrs.size = node.getAttribute('size');
+            }
+            if (node.getAttribute('align')) {
+                const al = node.getAttribute('align').toLowerCase();
+                if (['left', 'center', 'right', 'justify'].includes(al)) {
+                    keepAttrs.align = al;
+                }
+            }
+            if (node.style && node.style.length > 0) {
+                const safeStyleParts = [];
+                for (let i = 0; i < node.style.length; i++) {
+                    const prop = node.style[i];
+                    if (allowedStyles.has(prop)) {
+                        const val = node.style.getPropertyValue(prop);
+                        if (val && !/url\s*\(|expression\s*\(/i.test(val)) {
+                            safeStyleParts.push(`${prop}:${val}`);
+                        }
+                    }
+                }
+                if (safeStyleParts.length > 0) {
+                    keepAttrs.style = safeStyleParts.join(';');
+                }
+            }
+            Array.from(node.attributes).forEach(attr => node.removeAttribute(attr.name));
+            Object.entries(keepAttrs).forEach(([k, v]) => node.setAttribute(k, v));
+        }
+
+        Array.from(container.childNodes).forEach(cleanNode);
+        return container.innerHTML;
+    }
+
+    function parseRichHtmlToBlocks(html, baseStyle) {
+        const container = document.createElement('div');
+        container.innerHTML = html || '';
+
+        const blocks = [];
+        let currentBlock = null;
+        const listStack = [];
+
+        function startNewBlock(align, indent, listType, listIndex) {
+            const blk = {
+                align: align || baseStyle.align || 'left',
+                indent: indent || 0,
+                listType: listType || null,
+                listIndex: listIndex || 0,
+                runs: []
+            };
+            blocks.push(blk);
+            currentBlock = blk;
+            return blk;
+        }
+
+        function ensureBlock(style) {
+            if (!currentBlock) {
+                startNewBlock(style.align, style.indent, null, 0);
+            }
+            return currentBlock;
+        }
+
+        function readBlockAlign(el, fallback) {
+            const stAlign = el.style && el.style.textAlign ? el.style.textAlign.toLowerCase() : '';
+            const attrAlign = (el.getAttribute && el.getAttribute('align') || '').toLowerCase();
+            const raw = stAlign || attrAlign;
+            if (raw === 'left' || raw === 'start') return 'left';
+            if (raw === 'center') return 'center';
+            if (raw === 'right' || raw === 'end') return 'right';
+            if (raw === 'justify') return 'justify';
+            return fallback;
+        }
+
+        function deriveInlineStyle(el, parentStyle) {
+            const s = { ...parentStyle };
+            const tag = el.tagName.toUpperCase();
+            if (tag === 'B' || tag === 'STRONG') s.bold = true;
+            if (tag === 'I' || tag === 'EM') s.italic = true;
+            if (tag === 'U') s.underline = true;
+            if (tag === 'S' || tag === 'STRIKE' || tag === 'DEL') s.strike = true;
+            if (tag === 'H1') { s.bold = true; s.fontSize = Math.round(baseStyle.fontSize * 1.6); }
+            if (tag === 'H2') { s.bold = true; s.fontSize = Math.round(baseStyle.fontSize * 1.35); }
+            if (tag === 'H3') { s.bold = true; s.fontSize = Math.round(baseStyle.fontSize * 1.15); }
+            if (tag === 'FONT') {
+                const fc = el.getAttribute('color');
+                if (fc) s.color = fc;
+                const fz = parseInt(el.getAttribute('size') || '', 10);
+                if (!Number.isNaN(fz)) {
+                    const map = { 1: 12, 2: 15, 3: 18, 4: 22, 5: 28, 6: 36, 7: 44 };
+                    if (map[fz]) s.fontSize = map[fz];
+                }
+            }
+            if (el.style) {
+                if (el.style.color) s.color = el.style.color;
+                if (el.style.backgroundColor && el.style.backgroundColor !== 'transparent' && el.style.backgroundColor !== 'rgba(0, 0, 0, 0)') {
+                    s.bgColor = el.style.backgroundColor;
+                }
+                if (el.style.fontSize) {
+                    const px = parseFloat(el.style.fontSize);
+                    if (!Number.isNaN(px) && px >= 8 && px <= 120) s.fontSize = px;
+                }
+                if (el.style.fontWeight) {
+                    const fw = el.style.fontWeight;
+                    if (fw === 'bold' || fw === 'bolder' || parseInt(fw, 10) >= 600) s.bold = true;
+                    else if (fw === 'normal' || parseInt(fw, 10) < 500) s.bold = false;
+                }
+                if (el.style.fontStyle) {
+                    s.italic = el.style.fontStyle === 'italic' || el.style.fontStyle === 'oblique';
+                }
+                if (el.style.textDecoration) {
+                    if (el.style.textDecoration.includes('underline')) s.underline = true;
+                    if (el.style.textDecoration.includes('line-through')) s.strike = true;
+                }
+                if (el.style.fontFamily) {
+                    if (/serif/i.test(el.style.fontFamily) && !/sans-serif/i.test(el.style.fontFamily)) s.fontFamily = 'serif';
+                    else if (/mono|consolas|courier/i.test(el.style.fontFamily)) s.fontFamily = 'mono';
+                }
+            }
+            s.align = readBlockAlign(el, s.align);
+            return s;
+        }
+
+        function walk(node, style) {
+            if (node.nodeType === Node.TEXT_NODE) {
+                const raw = node.nodeValue || '';
+                if (!raw) return;
+                // Leere Whitespace-Knoten zwischen Block-Tags überspringen
+                const blk = ensureBlock(style);
+                const normalized = raw.replace(/\r\n/g, '\n').replace(/\u00a0/g, ' ');
+                const parts = normalized.split('\n');
+                parts.forEach((part, idx) => {
+                    if (idx > 0) {
+                        startNewBlock(style.align, style.indent, null, 0);
+                    }
+                    if (part.length > 0) {
+                        currentBlock.runs.push({
+                            text: part,
+                            bold: style.bold,
+                            italic: style.italic,
+                            underline: style.underline,
+                            strike: style.strike,
+                            color: style.color,
+                            bgColor: style.bgColor,
+                            fontSize: style.fontSize,
+                            fontFamily: style.fontFamily
+                        });
+                    }
+                });
+                return;
+            }
+            if (node.nodeType !== Node.ELEMENT_NODE) return;
+
+            const tag = node.tagName.toUpperCase();
+            const nextStyle = deriveInlineStyle(node, style);
+
+            if (tag === 'BR') {
+                const blk = ensureBlock(nextStyle);
+                // Wenn ein Block nur aus einem <br> besteht, leere Zeile behalten
+                if (blk.runs.length === 0) {
+                    blk.runs.push({
+                        text: '',
+                        bold: nextStyle.bold,
+                        italic: nextStyle.italic,
+                        underline: false,
+                        strike: false,
+                        color: nextStyle.color,
+                        bgColor: null,
+                        fontSize: nextStyle.fontSize,
+                        fontFamily: nextStyle.fontFamily
+                    });
+                }
+                currentBlock = null;
+                return;
+            }
+
+            if (tag === 'UL' || tag === 'OL') {
+                currentBlock = null;
+                listStack.push({ type: tag === 'OL' ? 'ol' : 'ul', count: 0 });
+                const listStyle = { ...nextStyle, indent: style.indent + 1 };
+                Array.from(node.childNodes).forEach(child => walk(child, listStyle));
+                listStack.pop();
+                currentBlock = null;
+                return;
+            }
+
+            if (tag === 'LI') {
+                const topList = listStack[listStack.length - 1] || { type: 'ul', count: 0 };
+                topList.count += 1;
+                const liStyle = { ...nextStyle, indent: Math.max(1, listStack.length || style.indent) };
+                startNewBlock(liStyle.align, liStyle.indent, topList.type, topList.count);
+                Array.from(node.childNodes).forEach(child => walk(child, liStyle));
+                currentBlock = null;
+                return;
+            }
+
+            if (tag === 'BLOCKQUOTE') {
+                currentBlock = null;
+                const bqStyle = { ...nextStyle, indent: style.indent + 1 };
+                Array.from(node.childNodes).forEach(child => walk(child, bqStyle));
+                currentBlock = null;
+                return;
+            }
+
+            const isBlockTag = tag === 'P' || tag === 'DIV' || /^H[1-6]$/.test(tag);
+            if (isBlockTag) {
+                currentBlock = null;
+                const hasDirectBlockChild = Array.from(node.children).some(c =>
+                    ['P', 'DIV', 'UL', 'OL', 'BLOCKQUOTE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6'].includes(c.tagName.toUpperCase())
+                );
+                if (!hasDirectBlockChild) {
+                    startNewBlock(nextStyle.align, nextStyle.indent, null, 0);
+                }
+                Array.from(node.childNodes).forEach(child => walk(child, nextStyle));
+                currentBlock = null;
+                return;
+            }
+
+            Array.from(node.childNodes).forEach(child => walk(child, nextStyle));
+        }
+
+        walk(container, baseStyle);
+        return blocks;
+    }
+
+    function getPostitPalette(bgColor) {
+        const key = (bgColor || '').toLowerCase();
+        if (key === '#eff6ff') return { body: '#eff6ff', header: '#bfdbfe', border: '#93c5fd', fold: '#93c5fd', title: '#1e3a8a' };
+        if (key === '#f0fdf4') return { body: '#f0fdf4', header: '#bbf7d0', border: '#86efac', fold: '#86efac', title: '#14532d' };
+        if (key === '#fce7f3') return { body: '#fce7f3', header: '#fbcfe8', border: '#f9a8d4', fold: '#f9a8d4', title: '#831843' };
+        if (key === '#ffffff') return { body: '#ffffff', header: '#e2e8f0', border: '#cbd5e1', fold: '#cbd5e1', title: '#1e293b' };
+        return { body: '#fef9c3', header: '#fde047', border: '#eab308', fold: '#facc15', title: '#713f12' };
+    }
+
+    function drawPostitFrame(ctx, x, y, w, h, bgColor, title, fontFamily) {
+        const pal = getPostitPalette(bgColor);
+        const headerH = 46;
+        const fold = 20;
+        const r = 6;
+
         ctx.save();
+        // Sanfter Post-it-Schatten
+        ctx.shadowColor = 'rgba(15, 23, 42, 0.16)';
+        ctx.shadowBlur = 14;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 5;
+
+        // Körper mit umgeknickter Ecke unten rechts
+        ctx.beginPath();
+        ctx.moveTo(x + r, y);
+        ctx.lineTo(x + w - r, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+        ctx.lineTo(x + w, y + h - fold);
+        ctx.lineTo(x + w - fold, y + h);
+        ctx.lineTo(x + r, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+        ctx.lineTo(x, y + r);
+        ctx.quadraticCurveTo(x, y, x + r, y);
+        ctx.closePath();
+        ctx.fillStyle = pal.body;
+        ctx.fill();
+
+        // Schatten für innere Details aus
+        ctx.shadowColor = 'transparent';
+        ctx.shadowBlur = 0;
+        ctx.shadowOffsetY = 0;
+
+        // Breiter oberer Rahmen / Kopfzeile
+        ctx.beginPath();
+        ctx.moveTo(x + r, y);
+        ctx.lineTo(x + w - r, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+        ctx.lineTo(x + w, y + headerH);
+        ctx.lineTo(x, y + headerH);
+        ctx.lineTo(x, y + r);
+        ctx.quadraticCurveTo(x, y, x + r, y);
+        ctx.closePath();
+        ctx.fillStyle = pal.header;
+        ctx.fill();
+
+        // Trennlinie unter Kopfzeile
+        ctx.strokeStyle = pal.border;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(x, y + headerH);
+        ctx.lineTo(x + w, y + headerH);
+        ctx.stroke();
+
+        // Außenkontur
+        ctx.beginPath();
+        ctx.moveTo(x + r, y);
+        ctx.lineTo(x + w - r, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+        ctx.lineTo(x + w, y + h - fold);
+        ctx.lineTo(x + w - fold, y + h);
+        ctx.lineTo(x + r, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+        ctx.lineTo(x, y + r);
+        ctx.quadraticCurveTo(x, y, x + r, y);
+        ctx.closePath();
+        ctx.stroke();
+
+        // Eselsohr unten rechts
+        ctx.beginPath();
+        ctx.moveTo(x + w - fold, y + h);
+        ctx.lineTo(x + w - fold, y + h - fold);
+        ctx.lineTo(x + w, y + h - fold);
+        ctx.closePath();
+        ctx.fillStyle = pal.fold;
+        ctx.fill();
+        ctx.stroke();
+
+        // Kopfzeilen-Titel (z. B. "Achtung", "Notiz", "Merke")
+        const titleText = String(title || '').trim();
+        if (titleText) {
+            ctx.fillStyle = pal.title;
+            ctx.font = `700 22px ${getTextFontFamilyStack(fontFamily || 'sans')}`;
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(x + 12, y, Math.max(20, w - 24), headerH);
+            ctx.clip();
+            ctx.fillText(titleText, x + 16, y + headerH / 2 + 1);
+            ctx.restore();
+        }
+        ctx.restore();
+        return headerH;
+    }
+
+    function drawRichTextObject(ctx, t) {
+        const baseFontSize = t.fontSize || 24;
+        const baseStyle = {
+            bold: false,
+            italic: false,
+            underline: false,
+            strike: false,
+            color: t.color || '#111827',
+            bgColor: null,
+            fontSize: baseFontSize,
+            fontFamily: t.fontFamily || 'sans',
+            align: t.align || 'left',
+            indent: 0
+        };
+
+        const blocks = parseRichHtmlToBlocks(t.richHtml, baseStyle);
+        const pad = 16;
+        const boxW = Math.max(180, t.w || 520);
+
+        function buildFontStr(run) {
+            const stylePart = run.italic ? 'italic ' : '';
+            const weightPart = run.bold ? '700 ' : '400 ';
+            return `${stylePart}${weightPart}${run.fontSize}px ${getTextFontFamilyStack(run.fontFamily)}`;
+        }
+
+        // Layout-Phase: Alle Blöcke in visuelle Zeilen umbrechen
+        const laidOutLines = [];
+        let totalH = 0;
+
+        blocks.forEach((blk) => {
+            const blkMaxFs = blk.runs.reduce((m, r) => Math.max(m, r.fontSize || baseFontSize), baseFontSize);
+            const indentUnit = Math.max(34, Math.round(blkMaxFs * 1.55));
+            const leftOffset = blk.indent * indentUnit;
+            const availW = Math.max(60, boxW - pad * 2 - leftOffset);
+
+            // Runs in Tokens (Wörter & Leerzeichen) zerlegen
+            const tokens = [];
+            blk.runs.forEach((run) => {
+                if (!run.text) return;
+                const parts = run.text.match(/(\s+|\S+)/g) || [];
+                parts.forEach(part => {
+                    tokens.push({
+                        text: part,
+                        isSpace: /^\s+$/.test(part),
+                        run
+                    });
+                });
+            });
+
+            if (tokens.length === 0) {
+                const emptyH = baseFontSize * 1.38;
+                laidOutLines.push({
+                    block: blk,
+                    leftOffset,
+                    availW,
+                    tokens: [],
+                    width: 0,
+                    maxFontSize: baseFontSize,
+                    lineHeight: emptyH,
+                    isFirstLineInBlock: true,
+                    isLastLineInBlock: true
+                });
+                totalH += emptyH;
+                return;
+            }
+
+            let curTokens = [];
+            let curW = 0;
+            let curMaxFs = baseFontSize;
+            let isFirst = true;
+
+            function pushLine(isLast) {
+                // Führende/abschließende Leerzeichen am Zeilenende entfernen
+                while (curTokens.length > 0 && curTokens[curTokens.length - 1].isSpace) {
+                    const popped = curTokens.pop();
+                    curW -= popped.width;
+                }
+                const lh = curMaxFs * 1.38;
+                laidOutLines.push({
+                    block: blk,
+                    leftOffset,
+                    availW,
+                    tokens: curTokens,
+                    width: Math.max(0, curW),
+                    maxFontSize: curMaxFs,
+                    lineHeight: lh,
+                    isFirstLineInBlock: isFirst,
+                    isLastLineInBlock: isLast
+                });
+                totalH += lh;
+                curTokens = [];
+                curW = 0;
+                curMaxFs = baseFontSize;
+                isFirst = false;
+            }
+
+            tokens.forEach((tok) => {
+                ctx.font = buildFontStr(tok.run);
+                const w = ctx.measureText(tok.text).width;
+                tok.width = w;
+
+                // Einzelnes überlanges Wort ggf. hart umbrechen
+                if (!tok.isSpace && w > availW) {
+                    if (curTokens.length > 0) pushLine(false);
+                    let chunk = '';
+                    for (const ch of tok.text) {
+                        const test = chunk + ch;
+                        if (ctx.measureText(test).width > availW && chunk.length > 0) {
+                            const cw = ctx.measureText(chunk).width;
+                            curTokens.push({ text: chunk, isSpace: false, run: tok.run, width: cw });
+                            curW += cw;
+                            curMaxFs = Math.max(curMaxFs, tok.run.fontSize);
+                            pushLine(false);
+                            chunk = ch;
+                        } else {
+                            chunk = test;
+                        }
+                    }
+                    if (chunk.length > 0) {
+                        const cw = ctx.measureText(chunk).width;
+                        curTokens.push({ text: chunk, isSpace: false, run: tok.run, width: cw });
+                        curW += cw;
+                        curMaxFs = Math.max(curMaxFs, tok.run.fontSize);
+                    }
+                    return;
+                }
+
+                if (curTokens.length === 0 && tok.isSpace) {
+                    return; // Kein führendes Leerzeichen nach automatischem Umbruch
+                }
+
+                if (curW + w > availW && curTokens.length > 0) {
+                    pushLine(false);
+                    if (tok.isSpace) return;
+                }
+
+                curTokens.push(tok);
+                curW += w;
+                curMaxFs = Math.max(curMaxFs, tok.run.fontSize);
+            });
+
+            if (curTokens.length > 0 || isFirst) {
+                pushLine(true);
+            }
+        });
+
+        const headerH = t.hasPostit ? 46 : 0;
+        const boxH = Math.max(48 + headerH, totalH + pad * 2 + headerH);
+        t.w = boxW;
+        t.h = boxH;
+
+        // Hintergrund / Post-it / Rahmen / Sprechblase zeichnen
+        const customBg = t.bgColor && t.bgColor !== 'transparent' ? t.bgColor : null;
+        if (t.hasPostit) {
+            drawPostitFrame(ctx, t.x, t.y, boxW, boxH, customBg, t.postitTitle, t.fontFamily);
+        } else if (t.hasBubble) {
+            ctx.fillStyle = customBg || 'rgba(255, 255, 255, 0.95)';
+            ctx.strokeStyle = t.color || '#111827';
+            ctx.lineWidth = 2.5;
+            drawCalloutBubblePath(ctx, t.x, t.y, boxW, boxH);
+            ctx.fill();
+            ctx.stroke();
+        } else if (t.hasBox) {
+            ctx.fillStyle = customBg || 'rgba(255, 255, 255, 0.92)';
+            ctx.strokeStyle = t.color || '#111827';
+            ctx.lineWidth = 2;
+            drawRoundedRectPath(ctx, t.x, t.y, boxW, boxH, 10);
+            ctx.fill();
+            ctx.stroke();
+        } else if (customBg) {
+            ctx.fillStyle = customBg;
+            drawRoundedRectPath(ctx, t.x, t.y, boxW, boxH, 8);
+            ctx.fill();
+        }
+
+        // Text-Zeilen rendern
+        ctx.textBaseline = 'alphabetic';
+        let cursorY = t.y + headerH + pad;
+
+        laidOutLines.forEach((line) => {
+            const blk = line.block;
+            const baselineY = cursorY + line.maxFontSize * 0.96;
+            const startX = t.x + pad + line.leftOffset;
+
+            // Listen-Aufzählungszeichen (• / 1.)
+            if (line.isFirstLineInBlock && blk.listType) {
+                const markerFs = line.maxFontSize;
+                ctx.font = `600 ${markerFs}px ${getTextFontFamilyStack(baseStyle.fontFamily)}`;
+                ctx.fillStyle = baseStyle.color;
+                ctx.textAlign = 'right';
+                const marker = blk.listType === 'ol'
+                    ? `${blk.listIndex}.`
+                    : (blk.indent > 1 ? '◦' : '•');
+                ctx.fillText(marker, startX - 8, baselineY);
+                ctx.textAlign = 'left';
+            }
+
+            // Ausrichtung (Flattersatz links/rechts, Zentriert, Blocksatz)
+            let drawX = startX;
+            let extraSpaceGap = 0;
+            if (blk.align === 'center') {
+                drawX = startX + (line.availW - line.width) * 0.5;
+            } else if (blk.align === 'right') {
+                drawX = startX + (line.availW - line.width);
+            } else if (blk.align === 'justify' && !line.isLastLineInBlock) {
+                const spaceCount = line.tokens.filter(tk => tk.isSpace).length;
+                if (spaceCount > 0 && line.availW > line.width) {
+                    extraSpaceGap = (line.availW - line.width) / spaceCount;
+                }
+            }
+
+            ctx.textAlign = 'left';
+            line.tokens.forEach((tok) => {
+                const run = tok.run;
+                const drawW = tok.width + (tok.isSpace ? extraSpaceGap : 0);
+
+                if (run.bgColor) {
+                    ctx.fillStyle = run.bgColor;
+                    ctx.fillRect(drawX - 1, baselineY - run.fontSize * 0.88, drawW + 2, run.fontSize * 1.12);
+                }
+
+                if (!tok.isSpace) {
+                    ctx.font = buildFontStr(run);
+                    ctx.fillStyle = run.color || baseStyle.color;
+                    ctx.fillText(tok.text, drawX, baselineY);
+                }
+
+                if (run.underline) {
+                    ctx.strokeStyle = run.color || baseStyle.color;
+                    ctx.lineWidth = Math.max(1, run.fontSize * 0.065);
+                    ctx.beginPath();
+                    ctx.moveTo(drawX, baselineY + Math.max(2, run.fontSize * 0.1));
+                    ctx.lineTo(drawX + drawW, baselineY + Math.max(2, run.fontSize * 0.1));
+                    ctx.stroke();
+                }
+
+                if (run.strike) {
+                    ctx.strokeStyle = run.color || baseStyle.color;
+                    ctx.lineWidth = Math.max(1, run.fontSize * 0.065);
+                    ctx.beginPath();
+                    ctx.moveTo(drawX, baselineY - run.fontSize * 0.3);
+                    ctx.lineTo(drawX + drawW, baselineY - run.fontSize * 0.3);
+                    ctx.stroke();
+                }
+
+                drawX += drawW;
+            });
+
+            cursorY += line.lineHeight;
+        });
+    }
+
+    function drawTextObject(ctx, t) {
+        if (!t) return;
+        if (AppState.editingExistingTextId && t.id === AppState.editingExistingTextId) return;
+        if (!t.richHtml && !t.text) return;
+        ctx.save();
+        if (t.richHtml) {
+            drawRichTextObject(ctx, t);
+            ctx.restore();
+            return;
+        }
         const fontSize = t.fontSize || 24;
-        ctx.font = `600 ${fontSize}px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+        ctx.font = `600 ${fontSize}px ${getTextFontFamilyStack(t.fontFamily || 'sans')}`;
         const lines = String(t.text).split('\n');
         const lineHeight = fontSize * 1.32;
         let maxW = 80;
@@ -1886,31 +2726,39 @@
             if (m > maxW) maxW = m;
         });
         const pad = 14;
+        const headerH = t.hasPostit ? 46 : 0;
         const boxW = Math.max(t.w || 0, maxW + pad * 2);
-        const boxH = Math.max(t.h || 0, lines.length * lineHeight + pad * 2);
+        const boxH = Math.max(t.h || 0, lines.length * lineHeight + pad * 2 + headerH);
         t.w = boxW;
         t.h = boxH;
 
-        if (t.hasBubble) {
-            ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+        const customBg = t.bgColor && t.bgColor !== 'transparent' ? t.bgColor : null;
+        if (t.hasPostit) {
+            drawPostitFrame(ctx, t.x, t.y, boxW, boxH, customBg, t.postitTitle, t.fontFamily);
+        } else if (t.hasBubble) {
+            ctx.fillStyle = customBg || 'rgba(255, 255, 255, 0.95)';
             ctx.strokeStyle = t.color || '#111827';
             ctx.lineWidth = 2.5;
             drawCalloutBubblePath(ctx, t.x, t.y, boxW, boxH);
             ctx.fill();
             ctx.stroke();
         } else if (t.hasBox) {
-            ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+            ctx.fillStyle = customBg || 'rgba(255, 255, 255, 0.92)';
             ctx.strokeStyle = t.color || '#111827';
             ctx.lineWidth = 2;
             drawRoundedRectPath(ctx, t.x, t.y, boxW, boxH, 10);
             ctx.fill();
             ctx.stroke();
+        } else if (customBg) {
+            ctx.fillStyle = customBg;
+            drawRoundedRectPath(ctx, t.x, t.y, boxW, boxH, 8);
+            ctx.fill();
         }
 
         ctx.fillStyle = t.color || '#111827';
         ctx.textBaseline = 'top';
         lines.forEach((line, idx) => {
-            ctx.fillText(line, t.x + pad, t.y + pad + idx * lineHeight);
+            ctx.fillText(line, t.x + pad, t.y + headerH + pad + idx * lineHeight);
         });
         ctx.restore();
     }
@@ -2210,8 +3058,12 @@
         const canvas = DOM.uiCanvas;
 
         // 1. Windows Ink Rechtsklick-Ring, Textauswahl & Drag-Verhalten kompromisslos blockieren
+        // (Ausnahme: im aktiven Rich-Text-Editor muss Textmarkieren & Rechtsklick-Menü funktionieren!)
         ['contextmenu', 'selectstart', 'dragstart'].forEach(evtName => {
             viewport.addEventListener(evtName, (e) => {
+                if (e.target && (e.target.isContentEditable || (e.target.closest && e.target.closest('.inline-text-editor-wrap')))) {
+                    return;
+                }
                 e.preventDefault();
                 return false;
             }, { passive: false });
@@ -2281,8 +3133,9 @@
     }
 
     function onViewportPointerDown(e) {
-        // Ignoriere Klicks auf eingebettete HTML-Editoren (Inline-Text / Lineal / Lasso- & Bild-Menü / Labor-Panels / Widgets / Scrollbalken)
+        // Ignoriere Klicks auf eingebettete HTML-Editoren (Inline-Text / Rich-Text-Toolbar / Lineal / Lasso- & Bild-Menü / Labor-Panels / Widgets / Scrollbalken)
         if (e.target.closest('.inline-text-editor-wrap') ||
+            e.target.closest('.rich-text-floating-toolbar') ||
             e.target.closest('.lasso-floating-bar') ||
             e.target.closest('.floating-page-badge') ||
             e.target.closest('.canvas-scrollbar') ||
@@ -2358,7 +3211,7 @@
                 startPanY: AppState.viewPanY
             };
             try { DOM.canvasViewport.setPointerCapture(e.pointerId); } catch (_) {}
-            DOM.uiCanvas.style.cursor = 'grabbing';
+            setCanvasCursor('grabbing');
             return;
         }
 
@@ -2410,13 +3263,44 @@
         }
 
         if (effectiveTool === 'text') {
-            openInlineTextEditorAt(pt.x, pt.y);
+            // Wenn bereits ein Textfeld offen ist, schließt ein Klick außerhalb es sauber ab
+            // (verhindert auch versehentliches Neu-Erstellen nach Dropdown-Klicks)
+            if (AppState.editingTextObj) {
+                commitInlineTextIfActive();
+                AppState.isPenDrawing = false;
+                AppState.activePenPointerId = null;
+                return;
+            }
+            const pageData = getCurrentPageData();
+            let hitText = null;
+            if (pageData && Array.isArray(pageData.texts)) {
+                for (let i = pageData.texts.length - 1; i >= 0; i--) {
+                    const t = pageData.texts[i];
+                    const tw = t.w || 200;
+                    const th = t.h || 60;
+                    if (pt.x >= t.x && pt.x <= t.x + tw && pt.y >= t.y && pt.y <= t.y + th) {
+                        hitText = t;
+                        break;
+                    }
+                }
+            }
+            if (hitText) {
+                openInlineTextEditorAt(hitText.x, hitText.y, hitText);
+            } else {
+                openInlineTextEditorAt(pt.x, pt.y, null);
+            }
             AppState.isPenDrawing = false;
             AppState.activePenPointerId = null;
             return;
         }
 
         if (effectiveTool === 'select') {
+            if (AppState.editingTextObj) {
+                commitInlineTextIfActive();
+                AppState.isPenDrawing = false;
+                AppState.activePenPointerId = null;
+                return;
+            }
             if (tryStartSelectToolInteraction(e.pointerId, pt, true)) {
                 return;
             }
@@ -2600,6 +3484,16 @@
             AppState.viewPanX = AppState.mousePanState.startPanX + (e.clientX - AppState.mousePanState.startClientX);
             AppState.viewPanY = AppState.mousePanState.startPanY + (e.clientY - AppState.mousePanState.startClientY);
             applyViewportTransform();
+            return;
+        }
+
+        // Solange der Rich-Text-Editor offen ist oder der Zeiger über Editor/Toolbar liegt,
+        // niemals den Wacom-Schnellschreib-Fallback auslösen (sonst wird Textmarkieren mit der Maus blockiert!)
+        if (AppState.editingTextObj ||
+            (e.target && e.target.closest && (
+                e.target.closest('.inline-text-editor-wrap') ||
+                e.target.closest('.rich-text-floating-toolbar')
+            ))) {
             return;
         }
 
@@ -2859,7 +3753,7 @@
 
         if (AppState.mousePanState && e.pointerId === AppState.mousePanState.pointerId) {
             AppState.mousePanState = null;
-            DOM.uiCanvas.style.cursor = AppState.isSpacePressed ? 'grab' : 'crosshair';
+            setCanvasCursor(AppState.isSpacePressed ? 'grab' : getToolCanvasCursor(AppState.activeTool));
             try {
                 if (DOM.canvasViewport.hasPointerCapture(e.pointerId)) {
                     DOM.canvasViewport.releasePointerCapture(e.pointerId);
@@ -4519,10 +5413,16 @@
             const fsSel = document.getElementById('obj-insp-fontsize');
             const boxChk = document.getElementById('obj-insp-hasbox');
             const bubChk = document.getElementById('obj-insp-hasbubble');
+            const postChk = document.getElementById('obj-insp-haspostit');
+            const postRow = document.getElementById('obj-insp-postit-row');
+            const postInp = document.getElementById('obj-insp-postit-title');
             if (txtArea) txtArea.value = obj.text || '';
             if (fsSel) fsSel.value = String(obj.fontSize || 24);
             if (boxChk) boxChk.checked = Boolean(obj.hasBox);
             if (bubChk) bubChk.checked = Boolean(obj.hasBubble);
+            if (postChk) postChk.checked = Boolean(obj.hasPostit);
+            if (postRow) postRow.classList.toggle('hidden', !obj.hasPostit);
+            if (postInp) postInp.value = obj.postitTitle || '';
         }
 
         const currColor = (obj.color || '#111827').toLowerCase();
@@ -4627,6 +5527,16 @@
         }
 
         // Textfeld bearbeiten
+        const btnOpenRichText = document.getElementById('btn-obj-open-richtext');
+        if (btnOpenRichText) {
+            btnOpenRichText.addEventListener('click', () => {
+                const obj = getSelectedObjectData();
+                if (!obj || AppState.selectedObject?.kind !== 'text') return;
+                clearObjectSelection();
+                openInlineTextEditorAt(obj.x, obj.y, obj);
+            });
+        }
+
         const txtArea = document.getElementById('obj-insp-text');
         if (txtArea) {
             txtArea.addEventListener('keydown', (e) => e.stopPropagation());
@@ -4635,6 +5545,7 @@
                 const obj = getSelectedObjectData();
                 if (!obj) return;
                 obj.text = txtArea.value;
+                delete obj.richHtml; // Plain-Text-Override synchron halten
                 obj.w = 0; obj.h = 0; // Neu berechnen lassen
                 redrawMainCanvas();
                 drawUIOverlay();
@@ -4663,7 +5574,36 @@
         const bubChk = document.getElementById('obj-insp-hasbubble');
         if (bubChk) {
             bubChk.addEventListener('change', () => {
-                commitObjectEdit((obj) => { obj.hasBubble = bubChk.checked; });
+                commitObjectEdit((obj) => {
+                    obj.hasBubble = bubChk.checked;
+                    if (bubChk.checked) obj.hasPostit = false;
+                });
+            });
+        }
+
+        const postChk = document.getElementById('obj-insp-haspostit');
+        const postRow = document.getElementById('obj-insp-postit-row');
+        const postInp = document.getElementById('obj-insp-postit-title');
+        if (postChk) {
+            postChk.addEventListener('change', () => {
+                commitObjectEdit((obj) => {
+                    obj.hasPostit = postChk.checked;
+                    if (postChk.checked) {
+                        obj.hasBubble = false;
+                        if (!obj.postitTitle) obj.postitTitle = 'Notiz';
+                        if (!obj.bgColor || obj.bgColor === 'transparent') obj.bgColor = '#fef9c3';
+                    }
+                    obj.h = 0;
+                });
+                if (postRow) postRow.classList.toggle('hidden', !postChk.checked);
+                if (postInp && postChk.checked && !postInp.value) postInp.value = 'Notiz';
+            });
+        }
+        if (postInp) {
+            postInp.addEventListener('keydown', (e) => e.stopPropagation());
+            postInp.addEventListener('focus', () => saveHistorySnapshot());
+            postInp.addEventListener('input', () => {
+                commitObjectEdit((obj) => { obj.postitTitle = postInp.value; }, false);
             });
         }
 
@@ -5040,6 +5980,7 @@
 
     async function updateSingleThumbnail(pageIndex) {
         if (!AppState.currentNotebook) return;
+        const expectedNbId = AppState.currentNotebook.id;
         const pMeta = AppState.currentNotebook.pages[pageIndex];
         if (!pMeta) return;
         const thumbItem = DOM.thumbnailsGrid.querySelector(`.thumb-item[data-page-index="${pageIndex}"]`);
@@ -5050,7 +5991,11 @@
         const tCtx = tCanvas.getContext('2d');
         tCtx.clearRect(0, 0, tCanvas.width, tCanvas.height);
         await renderPageBackgroundToContext(tCtx, tCanvas.width, tCanvas.height, pMeta, AppState.currentNotebook);
-        const pData = AppState.pagesCache[pMeta.id];
+        let pData = AppState.pagesCache[pMeta.id];
+        if (!pData) {
+            pData = await ensurePageDataLoaded(pMeta);
+            if (!AppState.currentNotebook || AppState.currentNotebook.id !== expectedNbId) return;
+        }
         if (pData) {
             await renderPageObjectsToContext(tCtx, tCanvas.width, tCanvas.height, pData);
         }
@@ -5140,45 +6085,559 @@
         renderSidebarThumbnails();
     }
 
-    // Inline Textfeld / Sprechblasen Editor
-    function openInlineTextEditorAt(x, y) {
+    // Inline Rich-Text-Editor (für Tastatur-Notizen, Textboxen & Sprechblasen)
+    function updateRichTextToolbarState() {
+        const tb = DOM.richTextToolbar;
+        if (!tb || tb.classList.contains('hidden')) return;
+        const cmds = [
+            'bold', 'italic', 'underline', 'strikeThrough',
+            'justifyLeft', 'justifyCenter', 'justifyRight', 'justifyFull',
+            'insertUnorderedList', 'insertOrderedList'
+        ];
+        cmds.forEach(cmd => {
+            const btn = tb.querySelector(`[data-rte-cmd="${cmd}"]`);
+            if (!btn) return;
+            let active = false;
+            try { active = document.queryCommandState(cmd); } catch (_) {}
+            btn.classList.toggle('active', Boolean(active));
+        });
+    }
+
+    let _savedRteRange = null;
+    function saveRteSelectionIfInside() {
+        const area = DOM.inlineTextArea;
+        if (!area) return;
+        const sel = window.getSelection();
+        if (sel && sel.rangeCount > 0 && area.contains(sel.anchorNode) && area.contains(sel.focusNode)) {
+            _savedRteRange = sel.getRangeAt(0).cloneRange();
+        }
+    }
+
+    function restoreRteSelection() {
+        const area = DOM.inlineTextArea;
+        if (!area || !_savedRteRange) return false;
+        try {
+            if (!area.contains(_savedRteRange.startContainer) || !area.contains(_savedRteRange.endContainer)) {
+                return false;
+            }
+            const sel = window.getSelection();
+            sel.removeAllRanges();
+            sel.addRange(_savedRteRange);
+            return !sel.isCollapsed;
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function applyFontSizeToSelection(px) {
+        const area = DOM.inlineTextArea;
+        if (!area) return;
+        area.focus();
+        let sel = window.getSelection();
+        let hasSelectionInArea = sel && sel.rangeCount > 0 && !sel.isCollapsed && area.contains(sel.anchorNode);
+        if (!hasSelectionInArea) {
+            hasSelectionInArea = restoreRteSelection();
+            sel = window.getSelection();
+        }
+
+        if (hasSelectionInArea) {
+            try {
+                document.execCommand('fontSize', false, '7');
+                const fonts = area.querySelectorAll('font[size="7"]');
+                fonts.forEach(f => {
+                    const span = document.createElement('span');
+                    span.style.fontSize = px + 'px';
+                    while (f.firstChild) span.appendChild(f.firstChild);
+                    f.replaceWith(span);
+                });
+            } catch (_) {}
+        } else {
+            const isEmpty = (area.innerText || '').replace(/\u200B/g, '').trim() === '';
+            if (isEmpty) {
+                area.style.fontSize = px + 'px';
+                if (AppState.editingTextObj) AppState.editingTextObj.fontSize = px;
+            } else {
+                // Nur ab Cursor-Position für neu getippten Text anwenden (bestehenden Text nicht verändern!)
+                if (!sel || sel.rangeCount === 0 || !area.contains(sel.anchorNode)) {
+                    restoreRteSelection();
+                    sel = window.getSelection();
+                }
+                if (sel && sel.rangeCount > 0 && area.contains(sel.anchorNode)) {
+                    const range = sel.getRangeAt(0);
+                    range.collapse(false);
+                    const span = document.createElement('span');
+                    span.style.fontSize = px + 'px';
+                    const zws = document.createTextNode('\u200B');
+                    span.appendChild(zws);
+                    range.insertNode(span);
+                    const newRange = document.createRange();
+                    newRange.setStart(zws, 1);
+                    newRange.collapse(true);
+                    sel.removeAllRanges();
+                    sel.addRange(newRange);
+                }
+            }
+        }
+        saveRteSelectionIfInside();
+        area.focus();
+    }
+
+    function openInlineTextEditorAt(x, y, existingTextObj = null) {
         commitInlineTextIfActive();
-        AppState.editingTextObj = {
-            id: 'txt_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
-            x: Math.max(20, Math.min(PAGE_WIDTH - 280, x)),
-            y: Math.max(20, Math.min(PAGE_HEIGHT - 140, y)),
-            text: '',
-            color: AppState.activeColor,
-            fontSize: parseInt(DOM.textFontSize.value, 10) || 24,
-            hasBox: DOM.textHasBox.checked,
-            hasBubble: DOM.textHasBubble.checked
-        };
-        DOM.inlineTextWrap.style.left = AppState.editingTextObj.x + 'px';
-        DOM.inlineTextWrap.style.top = AppState.editingTextObj.y + 'px';
-        DOM.inlineTextArea.value = '';
+
+        const defaultW = existingTextObj
+            ? Math.max(220, Math.min(PAGE_WIDTH - 40, existingTextObj.w || 520))
+            : Math.min(540, PAGE_WIDTH - 40);
+        const startX = Math.max(20, Math.min(PAGE_WIDTH - defaultW - 20, x));
+        const startY = Math.max(20, Math.min(PAGE_HEIGHT - 180, y));
+
+        if (existingTextObj) {
+            AppState.editingExistingTextId = existingTextObj.id;
+            AppState.editingTextObj = {
+                ...existingTextObj,
+                x: Math.max(10, Math.min(PAGE_WIDTH - defaultW - 10, existingTextObj.x)),
+                y: existingTextObj.y,
+                w: defaultW
+            };
+        } else {
+            AppState.editingExistingTextId = null;
+            AppState.editingTextObj = {
+                id: 'txt_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+                x: startX,
+                y: startY,
+                w: defaultW,
+                text: '',
+                richHtml: '',
+                color: AppState.activeColor || '#111827',
+                fontSize: parseInt(DOM.textFontSize.value, 10) || 32,
+                fontFamily: (DOM.textFontFamily && DOM.textFontFamily.value) || 'sans',
+                align: 'left',
+                bgColor: (DOM.textBgColor && DOM.textBgColor.value) || 'transparent',
+                hasBox: DOM.textHasBox.checked,
+                hasBubble: DOM.textHasBubble.checked,
+                hasPostit: Boolean(DOM.textHasPostit && DOM.textHasPostit.checked),
+                postitTitle: (DOM.textPostitTitle && DOM.textPostitTitle.value) || 'Notiz'
+            };
+        }
+
+        const obj = AppState.editingTextObj;
+        DOM.inlineTextWrap.style.left = obj.x + 'px';
+        DOM.inlineTextWrap.style.top = obj.y + 'px';
+        DOM.inlineTextWrap.style.width = Math.max(220, obj.w || 520) + 'px';
+        DOM.inlineTextArea.style.minHeight = Math.max(96, (obj.h || 110) - 24) + 'px';
+
+        if (DOM.textFontSize) DOM.textFontSize.value = String(obj.fontSize || 32);
+        if (DOM.textFontFamily) DOM.textFontFamily.value = obj.fontFamily || 'sans';
+        if (DOM.textForeColor) DOM.textForeColor.value = /^#[0-9a-f]{6}$/i.test(obj.color || '') ? obj.color : '#111827';
+        if (DOM.textBgColor) DOM.textBgColor.value = obj.bgColor || 'transparent';
+        if (DOM.textHasBox) DOM.textHasBox.checked = Boolean(obj.hasBox);
+        if (DOM.textHasBubble) DOM.textHasBubble.checked = Boolean(obj.hasBubble);
+        if (DOM.textHasPostit) DOM.textHasPostit.checked = Boolean(obj.hasPostit);
+        if (DOM.textPostitTitle) DOM.textPostitTitle.value = obj.postitTitle || 'Notiz';
+
+        syncInlinePostitVisuals();
+
+        DOM.inlineTextArea.style.fontSize = (obj.fontSize || 32) + 'px';
+        DOM.inlineTextArea.style.fontFamily = getTextFontFamilyStack(obj.fontFamily || 'sans');
+        DOM.inlineTextArea.style.color = obj.color || '#111827';
+
+        if (obj.richHtml) {
+            DOM.inlineTextArea.innerHTML = sanitizeRichHtml(obj.richHtml);
+        } else if (obj.text) {
+            DOM.inlineTextArea.innerHTML = escapeHtml(obj.text).replace(/\n/g, '<br>');
+        } else {
+            DOM.inlineTextArea.innerHTML = '';
+        }
+
         DOM.inlineTextWrap.classList.remove('hidden');
-        setTimeout(() => DOM.inlineTextArea.focus(), 20);
+        if (DOM.richTextToolbar) DOM.richTextToolbar.classList.remove('hidden');
+        redrawMainCanvas();
+
+        setTimeout(() => {
+            DOM.inlineTextArea.focus();
+            // Caret ans Ende setzen
+            try {
+                const range = document.createRange();
+                range.selectNodeContents(DOM.inlineTextArea);
+                range.collapse(false);
+                const sel = window.getSelection();
+                sel.removeAllRanges();
+                sel.addRange(range);
+            } catch (_) {}
+            updateRichTextToolbarState();
+        }, 20);
+    }
+
+    function cancelInlineTextEdit() {
+        if (!AppState.editingTextObj) return;
+        AppState.editingTextObj = null;
+        AppState.editingExistingTextId = null;
+        DOM.inlineTextWrap.classList.add('hidden');
+        if (DOM.richTextToolbar) DOM.richTextToolbar.classList.add('hidden');
+        redrawMainCanvas();
     }
 
     function commitInlineTextIfActive() {
         if (!AppState.editingTextObj) return;
-        const val = DOM.inlineTextArea.value.trim();
-        if (val !== '') {
+        const plainText = (DOM.inlineTextArea.innerText || '').replace(/\u200B/g, '').replace(/\r\n/g, '\n').trim();
+        const cleanHtml = sanitizeRichHtml(DOM.inlineTextArea.innerHTML).replace(/\u200B/g, '');
+        const existingId = AppState.editingExistingTextId;
+        const pageData = getCurrentPageData();
+
+        if (plainText !== '') {
             saveHistorySnapshot();
-            AppState.editingTextObj.text = val;
-            AppState.editingTextObj.color = AppState.activeColor;
-            AppState.editingTextObj.fontSize = parseInt(DOM.textFontSize.value, 10) || 24;
-            AppState.editingTextObj.hasBox = DOM.textHasBox.checked;
-            AppState.editingTextObj.hasBubble = DOM.textHasBubble.checked;
-            const pageData = getCurrentPageData();
+            const obj = AppState.editingTextObj;
+            obj.text = plainText;
+            obj.richHtml = cleanHtml;
+            obj.color = (DOM.textForeColor && DOM.textForeColor.value) || obj.color || AppState.activeColor || '#111827';
+            obj.fontSize = parseInt(DOM.textFontSize.value, 10) || obj.fontSize || 24;
+            obj.fontFamily = (DOM.textFontFamily && DOM.textFontFamily.value) || obj.fontFamily || 'sans';
+            obj.bgColor = (DOM.textBgColor && DOM.textBgColor.value) || 'transparent';
+            obj.hasBox = DOM.textHasBox.checked;
+            obj.hasBubble = DOM.textHasBubble.checked;
+            obj.hasPostit = Boolean(DOM.textHasPostit && DOM.textHasPostit.checked);
+            obj.postitTitle = obj.hasPostit ? ((DOM.textPostitTitle && DOM.textPostitTitle.value.trim()) || 'Notiz') : '';
+
+            const measuredW = Math.round(DOM.inlineTextWrap.offsetWidth || obj.w || 520);
+            obj.w = Math.max(200, Math.min(PAGE_WIDTH - 40, measuredW));
+            obj.h = 0; // Höhe beim Zeichnen exakt berechnen
+
             if (pageData) {
-                pageData.texts.push(AppState.editingTextObj);
+                if (existingId) {
+                    const idx = (pageData.texts || []).findIndex(t => t.id === existingId);
+                    if (idx >= 0) {
+                        pageData.texts[idx] = obj;
+                    } else {
+                        pageData.texts.push(obj);
+                    }
+                } else {
+                    pageData.texts.push(obj);
+                }
                 triggerPageAutoSave();
             }
+        } else if (existingId && pageData) {
+            // Wenn ein bestehendes Textfeld komplett geleert wurde -> entfernen
+            saveHistorySnapshot();
+            pageData.texts = (pageData.texts || []).filter(t => t.id !== existingId);
+            triggerPageAutoSave();
         }
+
         AppState.editingTextObj = null;
+        AppState.editingExistingTextId = null;
         DOM.inlineTextWrap.classList.add('hidden');
+        if (DOM.richTextToolbar) DOM.richTextToolbar.classList.add('hidden');
         redrawMainCanvas();
+        scheduleThumbnailRefresh(AppState.currentPageIndex);
+    }
+
+    function syncInlinePostitVisuals() {
+        const isPostit = Boolean(DOM.textHasPostit && DOM.textHasPostit.checked);
+        const bgVal = (DOM.textBgColor && DOM.textBgColor.value) || 'transparent';
+        if (DOM.rtePostitHeader) {
+            DOM.rtePostitHeader.classList.toggle('hidden', !isPostit);
+            if (isPostit) {
+                const pal = getPostitPalette(bgVal === 'transparent' ? '#fef9c3' : bgVal);
+                DOM.rtePostitHeader.style.background = pal.header;
+                DOM.inlineTextArea.style.backgroundColor = pal.body;
+                return;
+            }
+        }
+        if (DOM.inlineTextArea) {
+            DOM.inlineTextArea.style.backgroundColor = (bgVal && bgVal !== 'transparent') ? bgVal : 'transparent';
+        }
+    }
+
+    function initRichTextEditorEvents() {
+        const wrap = DOM.inlineTextWrap;
+        const tb = DOM.richTextToolbar;
+        const area = DOM.inlineTextArea;
+        if (!wrap || !tb || !area) return;
+
+        // Klicks & Ziehen (Textmarkieren!) in Box oder Toolbar dürfen niemals an canvasViewport durchschlagen
+        [wrap, tb].forEach(el => {
+            el.addEventListener('pointerdown', (e) => e.stopPropagation());
+            el.addEventListener('pointermove', (e) => e.stopPropagation());
+            el.addEventListener('pointerup', (e) => e.stopPropagation());
+            el.addEventListener('mousedown', (e) => e.stopPropagation());
+        });
+
+        // Beim Einfügen (Strg+V) fremde Mini-Web-Schriftgrößen entfernen und sauberen Text einfügen
+        area.addEventListener('paste', (e) => {
+            e.preventDefault();
+            const text = (e.clipboardData || window.clipboardData)?.getData('text/plain') || '';
+            if (text) {
+                try {
+                    document.execCommand('insertText', false, text);
+                } catch (_) {
+                    const sel = window.getSelection();
+                    if (sel && sel.rangeCount > 0) {
+                        const range = sel.getRangeAt(0);
+                        range.deleteContents();
+                        range.insertNode(document.createTextNode(text));
+                        range.collapse(false);
+                    }
+                }
+            }
+        });
+
+        // Toolbar-Buttons (mousedown preventDefault hält die Textauswahl aktiv!)
+        tb.querySelectorAll('[data-rte-cmd]').forEach(btn => {
+            btn.addEventListener('mousedown', (e) => e.preventDefault());
+            btn.addEventListener('click', () => {
+                const cmd = btn.dataset.rteCmd;
+                area.focus();
+                try { document.execCommand(cmd, false, null); } catch (_) {}
+                updateRichTextToolbarState();
+            });
+        });
+
+        // Gelb hervorheben (Toggle)
+        const hiliteBtn = document.getElementById('btn-text-hilite');
+        if (hiliteBtn) {
+            hiliteBtn.addEventListener('mousedown', (e) => e.preventDefault());
+            hiliteBtn.addEventListener('click', () => {
+                area.focus();
+                let currentBg = '';
+                try { currentBg = String(document.queryCommandValue('hiliteColor') || ''); } catch (_) {}
+                const isYellow = /254,\s*240,\s*138|#fef08a/i.test(currentBg);
+                try {
+                    document.execCommand('hiliteColor', false, isYellow ? 'transparent' : '#fef08a');
+                } catch (_) {
+                    try { document.execCommand('backColor', false, isYellow ? 'transparent' : '#fef08a'); } catch (__) {}
+                }
+                updateRichTextToolbarState();
+            });
+        }
+
+        // Schriftfarbe (Swatches + Color-Picker)
+        function applyForeColor(hex) {
+            if (DOM.textForeColor) DOM.textForeColor.value = hex;
+            area.focus();
+            let sel = window.getSelection();
+            let hasSelection = sel && sel.rangeCount > 0 && !sel.isCollapsed && area.contains(sel.anchorNode);
+            if (!hasSelection) {
+                hasSelection = restoreRteSelection();
+            }
+            if (hasSelection) {
+                try { document.execCommand('foreColor', false, hex); } catch (_) {}
+            } else {
+                area.style.color = hex;
+                if (AppState.editingTextObj) AppState.editingTextObj.color = hex;
+                try { document.execCommand('foreColor', false, hex); } catch (_) {}
+            }
+            saveRteSelectionIfInside();
+        }
+
+        tb.querySelectorAll('[data-rte-color]').forEach(dot => {
+            dot.addEventListener('mousedown', (e) => e.preventDefault());
+            dot.addEventListener('click', () => applyForeColor(dot.dataset.rteColor));
+        });
+
+        if (DOM.textForeColor) {
+            DOM.textForeColor.addEventListener('input', () => applyForeColor(DOM.textForeColor.value));
+        }
+
+        // Schriftgröße & Schriftart
+        if (DOM.textFontSize) {
+            DOM.textFontSize.addEventListener('change', () => {
+                const px = parseInt(DOM.textFontSize.value, 10) || 24;
+                applyFontSizeToSelection(px);
+            });
+        }
+
+        if (DOM.textFontFamily) {
+            DOM.textFontFamily.addEventListener('change', () => {
+                const fam = DOM.textFontFamily.value || 'sans';
+                area.style.fontFamily = getTextFontFamilyStack(fam);
+                if (AppState.editingTextObj) AppState.editingTextObj.fontFamily = fam;
+                area.focus();
+            });
+        }
+
+        if (DOM.textBgColor) {
+            DOM.textBgColor.addEventListener('change', () => {
+                const bg = DOM.textBgColor.value || 'transparent';
+                if (AppState.editingTextObj) AppState.editingTextObj.bgColor = bg;
+                syncInlinePostitVisuals();
+                area.focus();
+            });
+        }
+
+        if (DOM.textHasPostit) {
+            DOM.textHasPostit.addEventListener('change', () => {
+                const on = DOM.textHasPostit.checked;
+                if (on) {
+                    if (DOM.textHasBubble) DOM.textHasBubble.checked = false;
+                    if (DOM.textBgColor && (DOM.textBgColor.value === 'transparent' || DOM.textBgColor.value === '#ffffff')) {
+                        DOM.textBgColor.value = '#fef9c3';
+                    }
+                    if (AppState.editingTextObj) {
+                        AppState.editingTextObj.hasPostit = true;
+                        AppState.editingTextObj.hasBubble = false;
+                        AppState.editingTextObj.bgColor = DOM.textBgColor ? DOM.textBgColor.value : '#fef9c3';
+                    }
+                } else if (AppState.editingTextObj) {
+                    AppState.editingTextObj.hasPostit = false;
+                }
+                syncInlinePostitVisuals();
+                if (on && DOM.textPostitTitle) {
+                    DOM.textPostitTitle.focus();
+                    DOM.textPostitTitle.select();
+                } else {
+                    area.focus();
+                }
+            });
+        }
+
+        if (DOM.textHasBubble) {
+            DOM.textHasBubble.addEventListener('change', () => {
+                if (DOM.textHasBubble.checked && DOM.textHasPostit) {
+                    DOM.textHasPostit.checked = false;
+                    if (AppState.editingTextObj) AppState.editingTextObj.hasPostit = false;
+                    syncInlinePostitVisuals();
+                }
+            });
+        }
+
+        if (DOM.textPostitTitle) {
+            DOM.textPostitTitle.addEventListener('keydown', (e) => {
+                e.stopPropagation();
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    area.focus();
+                } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    cancelInlineTextEdit();
+                }
+            });
+            DOM.textPostitTitle.addEventListener('input', () => {
+                if (AppState.editingTextObj) AppState.editingTextObj.postitTitle = DOM.textPostitTitle.value;
+            });
+        }
+
+        wrap.querySelectorAll('[data-postit-preset]').forEach(chip => {
+            chip.addEventListener('mousedown', (e) => e.preventDefault());
+            chip.addEventListener('click', () => {
+                const val = chip.dataset.postitPreset || 'Notiz';
+                if (DOM.textPostitTitle) DOM.textPostitTitle.value = val;
+                if (AppState.editingTextObj) AppState.editingTextObj.postitTitle = val;
+                area.focus();
+            });
+        });
+
+        // Abbrechen & Übernehmen
+        const btnCancel = document.getElementById('btn-text-cancel');
+        if (btnCancel) btnCancel.addEventListener('click', cancelInlineTextEdit);
+        const btnCommit = document.getElementById('btn-text-commit');
+        if (btnCommit) btnCommit.addEventListener('click', commitInlineTextIfActive);
+
+        // Tastatur-Shortcuts im Editor
+        area.addEventListener('keydown', (e) => {
+            e.stopPropagation();
+            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                e.preventDefault();
+                commitInlineTextIfActive();
+                return;
+            }
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                cancelInlineTextEdit();
+                return;
+            }
+            if (e.key === 'Tab') {
+                e.preventDefault();
+                try { document.execCommand(e.shiftKey ? 'outdent' : 'indent', false, null); } catch (_) {}
+            }
+        });
+
+        area.addEventListener('keyup', () => { saveRteSelectionIfInside(); updateRichTextToolbarState(); });
+        area.addEventListener('mouseup', () => { saveRteSelectionIfInside(); updateRichTextToolbarState(); });
+        document.addEventListener('selectionchange', () => {
+            if (!wrap.classList.contains('hidden') && document.activeElement === area) {
+                saveRteSelectionIfInside();
+                updateRichTextToolbarState();
+            }
+        });
+
+        // Editor-Box über Kopfzeile 1:1 (Zoom-korrigiert) verschieben
+        const dragHandle = document.getElementById('rte-drag-handle');
+        if (dragHandle) {
+            let dragState = null;
+            dragHandle.addEventListener('pointerdown', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (!AppState.editingTextObj) return;
+                dragState = {
+                    pointerId: e.pointerId,
+                    startClientX: e.clientX,
+                    startClientY: e.clientY,
+                    origX: AppState.editingTextObj.x,
+                    origY: AppState.editingTextObj.y,
+                    boxW: wrap.offsetWidth || AppState.editingTextObj.w || 520,
+                    boxH: wrap.offsetHeight || 140
+                };
+                try { dragHandle.setPointerCapture(e.pointerId); } catch (_) {}
+            });
+            dragHandle.addEventListener('pointermove', (e) => {
+                if (!dragState || e.pointerId !== dragState.pointerId || !AppState.editingTextObj) return;
+                const zoom = Math.max(0.1, AppState.viewZoom || 1);
+                const dx = (e.clientX - dragState.startClientX) / zoom;
+                const dy = (e.clientY - dragState.startClientY) / zoom;
+                const maxX = Math.max(10, PAGE_WIDTH - dragState.boxW - 10);
+                const maxY = Math.max(10, PAGE_HEIGHT - Math.min(dragState.boxH, 120) - 10);
+                const nx = Math.max(10, Math.min(maxX, dragState.origX + dx));
+                const ny = Math.max(10, Math.min(maxY, dragState.origY + dy));
+                AppState.editingTextObj.x = nx;
+                AppState.editingTextObj.y = ny;
+                wrap.style.left = nx + 'px';
+                wrap.style.top = ny + 'px';
+            });
+            const endDrag = (e) => {
+                if (!dragState || e.pointerId !== dragState.pointerId) return;
+                try { dragHandle.releasePointerCapture(e.pointerId); } catch (_) {}
+                dragState = null;
+            };
+            dragHandle.addEventListener('pointerup', endDrag);
+            dragHandle.addEventListener('pointercancel', endDrag);
+        }
+
+        // Zoom-korrigierter Resize-Griff unten rechts (ersetzt fehlerhaftes natives CSS-resize im transform:scale)
+        const resizeHandle = document.getElementById('rte-resize-handle');
+        if (resizeHandle) {
+            let resState = null;
+            resizeHandle.addEventListener('pointerdown', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (!AppState.editingTextObj) return;
+                resState = {
+                    pointerId: e.pointerId,
+                    startClientX: e.clientX,
+                    startClientY: e.clientY,
+                    origW: wrap.offsetWidth || AppState.editingTextObj.w || 520,
+                    origMinH: area.offsetHeight || 96
+                };
+                try { resizeHandle.setPointerCapture(e.pointerId); } catch (_) {}
+            });
+            resizeHandle.addEventListener('pointermove', (e) => {
+                if (!resState || e.pointerId !== resState.pointerId || !AppState.editingTextObj) return;
+                const zoom = Math.max(0.1, AppState.viewZoom || 1);
+                const dx = (e.clientX - resState.startClientX) / zoom;
+                const dy = (e.clientY - resState.startClientY) / zoom;
+                const maxW = Math.max(220, PAGE_WIDTH - AppState.editingTextObj.x - 12);
+                const newW = Math.round(Math.max(220, Math.min(maxW, resState.origW + dx)));
+                const newMinH = Math.round(Math.max(72, Math.min(900, resState.origMinH + dy)));
+                AppState.editingTextObj.w = newW;
+                wrap.style.width = newW + 'px';
+                area.style.minHeight = newMinH + 'px';
+            });
+            const endResize = (e) => {
+                if (!resState || e.pointerId !== resState.pointerId) return;
+                try { resizeHandle.releasePointerCapture(e.pointerId); } catch (_) {}
+                resState = null;
+            };
+            resizeHandle.addEventListener('pointerup', endResize);
+            resizeHandle.addEventListener('pointercancel', endResize);
+        }
     }
 
     // =========================================================================
@@ -5221,8 +6680,8 @@
                 window.WebNotesLab.syncLabInspectorUI();
             }
         }
-        if (DOM.uiCanvas && !AppState.mousePanState) {
-            DOM.uiCanvas.style.cursor = toolName === 'select' ? 'default' : 'crosshair';
+        if (!AppState.mousePanState) {
+            setCanvasCursor(getToolCanvasCursor(toolName));
         }
         drawUIOverlay();
         AppState.activeTool = toolName;
@@ -6268,7 +7727,9 @@
         document.getElementById('btn-nb-act-delete').addEventListener('click', async () => {
             if (!activeMenuNotebook) return;
             if (!window.confirm(`Heft „${activeMenuNotebook.title}“ wirklich unwiderruflich löschen?`)) return;
-            await apiCall('delete_notebook', { notebookId: activeMenuNotebook.id });
+            const deletedId = activeMenuNotebook.id;
+            await apiCall('delete_notebook', { notebookId: deletedId });
+            await NotebookCacheDB.deleteNotebook(deletedId);
             document.getElementById('notebook-actions-modal').classList.add('hidden');
             await loadDashboard();
         });
@@ -6892,8 +8353,8 @@
             document.getElementById('btn-img-delete').click();
         });
 
-        // Inline Text Übernehmen
-        document.getElementById('btn-text-commit').addEventListener('click', commitInlineTextIfActive);
+        // Inline Rich-Text-Editor initialisieren
+        initRichTextEditorEvents();
 
         // Seiten hinzufügen & Blättern
         document.getElementById('btn-add-page-top').addEventListener('click', insertBlankPageAfterCurrent);
@@ -6925,11 +8386,11 @@
 
         // Tastatur-Shortcuts (Strg+Z / Strg+Y / Entf / Leertaste für Maus-Panning)
         window.addEventListener('keydown', (e) => {
-            if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+            if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable || (e.target.closest && (e.target.closest('#inline-text-editor-wrap') || e.target.closest('#rich-text-floating-toolbar')))) return;
             if (e.code === 'Space' && !e.repeat) {
                 e.preventDefault();
                 AppState.isSpacePressed = true;
-                if (DOM.uiCanvas && !AppState.mousePanState) DOM.uiCanvas.style.cursor = 'grab';
+                if (!AppState.mousePanState) setCanvasCursor('grab');
             } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
                 e.preventDefault();
                 if (e.shiftKey) performRedo(); else performUndo();
@@ -6958,8 +8419,8 @@
         window.addEventListener('keyup', (e) => {
             if (e.code === 'Space') {
                 AppState.isSpacePressed = false;
-                if (DOM.uiCanvas && !AppState.mousePanState) {
-                    DOM.uiCanvas.style.cursor = AppState.activeTool === 'select' ? 'default' : 'crosshair';
+                if (!AppState.mousePanState) {
+                    setCanvasCursor(getToolCanvasCursor(AppState.activeTool));
                 }
             }
         });
@@ -6988,6 +8449,7 @@
     // Exportiere zentrale Funktionen für Meilenstein 4 (app.js – Teil 2)
     Object.assign(window.WebNotesApp, {
         apiCall,
+        cacheDB: NotebookCacheDB,
         setSyncStatus,
         getCurrentPageMeta,
         getCurrentPageData,
@@ -7081,14 +8543,11 @@
         };
         writeOfflineQueue(queue);
 
-        // Zusätzlich lokalen Heft-Cache aktualisieren
+        // Zusätzlich lokalen Heft-Cache in IndexedDB aktualisieren (kein 5-MB-Limit)
         try {
             const app = getApp();
-            if (app.state.currentNotebook && app.state.currentNotebook.id === notebookId) {
-                localStorage.setItem('webnotes_nb_' + notebookId, JSON.stringify({
-                    meta: app.state.currentNotebook,
-                    pages: app.state.pagesCache
-                }));
+            if (app.state.currentNotebook && app.state.currentNotebook.id === notebookId && app.cacheDB) {
+                app.cacheDB.saveNotebook(notebookId, app.state.currentNotebook, app.state.pagesCache);
             }
         } catch (_) {}
     }
@@ -7558,18 +9017,6 @@
         progModal.classList.remove('hidden');
 
         try {
-            // Alle Seiten vom Server sicherstellen, damit keine Seite fehlt
-            try {
-                const allRes = await app.apiCall('get_all_pages', { notebookId: nb.id }, 'GET');
-                if (allRes.ok && allRes.pages) {
-                    Object.entries(allRes.pages).forEach(([pid, pData]) => {
-                        if (!app.state.pagesCache[pid]) {
-                            app.state.pagesCache[pid] = pData;
-                        }
-                    });
-                }
-            } catch (_) {}
-
             const EXPORT_W = 2480; // 300 DPI DIN A4 Breite
             const EXPORT_H = 3508; // 300 DPI DIN A4 Höhe
             const exportCanvas = document.createElement('canvas');
@@ -7588,6 +9035,18 @@
             const total = nb.pages.length;
             for (let i = 0; i < total; i++) {
                 const pMeta = nb.pages[i];
+                if (!app.state.pagesCache[pMeta.id]) {
+                    progSub.textContent = `Lade Seite ${i + 1} von ${total}...`;
+                    try {
+                        const pRes = await app.apiCall('get_page', {
+                            notebookId: nb.id,
+                            pageId: pMeta.id
+                        }, 'GET');
+                        if (pRes.ok && pRes.page) {
+                            app.state.pagesCache[pMeta.id] = pRes.page;
+                        }
+                    } catch (_) {}
+                }
                 const pData = app.state.pagesCache[pMeta.id] || {
                     strokes: [], shapes: [], texts: [], images: [], stickers: [], backgroundAsset: pMeta.backgroundAsset || null
                 };
